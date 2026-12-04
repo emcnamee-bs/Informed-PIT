@@ -13,6 +13,7 @@ use informed_pit::investigate::Deps;
 use informed_pit::kalshi::Client;
 use informed_pit::news::NewsEndpoints;
 use informed_pit::run::{self, Phase, SettledTrade};
+use informed_pit::universe::UniverseRules;
 use informed_pit::{report, status};
 use rusqlite::{params, Connection};
 use serde_json::Value;
@@ -42,6 +43,11 @@ fn fx() -> Fx {
         log,
         settings,
     }
+}
+
+/// Minimal universe rules (no series tags): every candidate is tagged `news`.
+fn rules() -> UniverseRules {
+    "allow_categories = []".parse().unwrap()
 }
 
 fn started() -> Fx {
@@ -821,9 +827,17 @@ async fn expire_old_runs_after_the_run_window() {
     assert_eq!(run::phase(c, after).unwrap(), Phase::SettlementOnly);
     let h = http(f.dir.path());
     let mut last_settle = i64::MAX / 2; // no settlement pass in this step
-    run::minute_step(&h, c, &f.log, &f.settings, after, &mut last_settle, &|| {
-        after
-    })
+    let rules = rules();
+    run::minute_step(
+        &h,
+        c,
+        &f.log,
+        &f.settings,
+        after,
+        &mut last_settle,
+        &|| after,
+        &rules,
+    )
     .await
     .unwrap();
     let status: String = c
@@ -863,6 +877,7 @@ async fn db_error_in_a_loop_step_is_returned_and_recorded() {
         START + 60,
         &mut last_settle,
         &|| START + 60,
+        &rules(),
     )
     .await
     .unwrap_err();

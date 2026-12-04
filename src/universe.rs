@@ -33,6 +33,21 @@ pub struct MarketWithCategory {
     pub lookup_failed: bool,
 }
 
+/// Owner-editable series tags (`[series_tags]` in `config/universe.toml`): which series are
+/// scheduled data releases (`data_feed`) or physical-world trackers (`tracker`) rather than news.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeriesTags {
+    /// Series-ticker prefixes tagged `data_feed`.
+    #[serde(default)]
+    pub data_feed: Vec<String>,
+    /// Series-ticker prefixes tagged `tracker`.
+    #[serde(default)]
+    pub tracker: Vec<String>,
+    /// Event categories tagged `data_feed` when no prefix matched (case-insensitive).
+    #[serde(default)]
+    pub data_feed_categories: Vec<String>,
+}
+
 /// Owner-editable universe rules (`config/universe.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UniverseRules {
@@ -47,6 +62,8 @@ pub struct UniverseRules {
     pub max_close_days: i64,
     #[serde(default = "default_min_close_secs")]
     pub min_close_secs: i64,
+    #[serde(default)]
+    pub series_tags: SeriesTags,
 }
 
 fn default_max_markets() -> usize {
@@ -65,6 +82,26 @@ impl UniverseRules {
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         text.parse()
             .with_context(|| format!("parse {}", path.display()))
+    }
+}
+
+/// The candidate tag for a series: `"data_feed"` or `"tracker"` when the series ticker starts with a
+/// listed prefix (`data_feed` prefixes first), `"data_feed"` when the event category is listed, else `"news"`.
+pub fn tag_for(rules: &UniverseRules, series_ticker: &str, category: Option<&str>) -> &'static str {
+    let tags = &rules.series_tags;
+    let starts = |list: &[String]| list.iter().any(|p| series_ticker.starts_with(p.as_str()));
+    if starts(&tags.data_feed) {
+        "data_feed"
+    } else if starts(&tags.tracker) {
+        "tracker"
+    } else if category.is_some_and(|c| {
+        tags.data_feed_categories
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(c))
+    }) {
+        "data_feed"
+    } else {
+        "news"
     }
 }
 

@@ -42,7 +42,7 @@ fn yes(total: f64, to_c: u32, now: i64) -> Score {
 }
 
 fn feed(c: &Connection, l: &EventLog, ticker: &str, event: &str, s: &Score, now: i64) -> Outcome {
-    on_score(c, l, ticker, event, s, now, THR, DAILY_CAP).unwrap()
+    on_score(c, l, ticker, event, "news", s, now, THR, DAILY_CAP).unwrap()
 }
 
 fn count(c: &Connection, sql: &str) -> i64 {
@@ -456,13 +456,13 @@ fn daily_cap_comes_from_the_setting() {
         let now = T0 + i;
         let ev = format!("EV{i}");
         assert!(matches!(
-            on_score(&c, &l, "M", &ev, &yes(85.0, 60, now), now, THR, 2).unwrap(),
+            on_score(&c, &l, "M", &ev, "news", &yes(85.0, 60, now), now, THR, 2).unwrap(),
             Outcome::NewCandidate(_)
         ));
     }
     let now = T0 + 10;
     assert_eq!(
-        on_score(&c, &l, "M", "EV2", &yes(85.0, 60, now), now, THR, 2).unwrap(),
+        on_score(&c, &l, "M", "EV2", "news", &yes(85.0, 60, now), now, THR, 2).unwrap(),
         Outcome::DailyCapSkipped
     );
 }
@@ -485,4 +485,26 @@ fn steady_state_same_move_for_3_days_creates_one_candidate() {
     assert_eq!((new, dedup, other), (1, 4_319, 0));
     assert_eq!(count(&c, "SELECT COUNT(*) FROM candidates"), 1);
     assert_eq!(count(&c, "SELECT COUNT(*) FROM candidate_markets"), 1);
+}
+
+#[test]
+fn on_score_stores_series_tag() {
+    let (_d, c, l) = setup();
+    let out = on_score(
+        &c,
+        &l,
+        "KXHORMUZWEEKLY-X",
+        "KXHORMUZWEEKLY-EV",
+        "tracker",
+        &yes(85.0, 60, T0),
+        T0,
+        THR,
+        DAILY_CAP,
+    )
+    .unwrap();
+    assert!(matches!(out, Outcome::NewCandidate(_)));
+    let tag: String = c
+        .query_row("SELECT series_tag FROM candidates", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tag, "tracker");
 }

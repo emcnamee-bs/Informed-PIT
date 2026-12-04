@@ -220,6 +220,7 @@ pub fn on_score(
     log: &EventLog,
     ticker: &str,
     event_ticker: &str,
+    series_tag: &str,
     s: &Score,
     now: i64,
     threshold: f64,
@@ -271,9 +272,9 @@ pub fn on_score(
             return Ok((Outcome::DailyCapSkipped, "daily_cap"));
         }
         tx.execute(
-            "INSERT INTO candidates (event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts, best_to_c, from_c)
-             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?5, ?6, ?7)",
-            params![event_ticker, direction, move_start_min, s.total, now, to_c, s.from_c],
+            "INSERT INTO candidates (event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts, best_to_c, from_c, series_tag)
+             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?5, ?6, ?7, ?8)",
+            params![event_ticker, direction, move_start_min, s.total, now, to_c, s.from_c, series_tag],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute(
@@ -292,6 +293,7 @@ pub fn on_score(
     };
     let mut payload = score_json(ticker, s);
     payload["event_ticker"] = json!(event_ticker);
+    payload["series_tag"] = json!(series_tag);
     payload["reason"] = json!(reason);
     payload["threshold"] = json!(threshold);
     log.log(kind, id, payload);

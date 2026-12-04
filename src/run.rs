@@ -555,21 +555,27 @@ pub fn score_all(
     minute_ts: i64,
     threshold: f64,
     daily_cap: u32,
+    rules: &UniverseRules,
 ) -> Result<ScoreReport> {
-    let markets: Vec<(String, String)> = conn
-        .prepare("SELECT ticker, event_ticker FROM markets WHERE active = 1 ORDER BY ticker")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    type Row = (String, String, Option<String>, Option<String>);
+    let markets: Vec<Row> = conn
+        .prepare(
+            "SELECT ticker, event_ticker, series_ticker, category FROM markets WHERE active = 1 ORDER BY ticker",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut rep = ScoreReport {
         markets: markets.len(),
         ..Default::default()
     };
-    for (ticker, event) in &markets {
+    for (ticker, event, series, category) in &markets {
+        let tag =
+            crate::universe::tag_for(rules, series.as_deref().unwrap_or(""), category.as_deref());
         let result = score::load_bars(conn, ticker, minute_ts)
             .map_err(anyhow::Error::from)
             .and_then(|bars| match score::score_market(&bars, minute_ts) {
                 Some(s) => candidates::on_score(
-                    conn, log, ticker, event, &s, minute_ts, threshold, daily_cap,
+                    conn, log, ticker, event, tag, &s, minute_ts, threshold, daily_cap,
                 )
                 .map(Some),
                 None => Ok(None),
@@ -614,6 +620,7 @@ async fn sleep_until_ts(ts: i64) {
 }
 
 /// One watcher tick and scoring pass for `minute_ts`. Errors are recorded, never returned.
+#[allow(clippy::too_many_arguments)]
 async fn minute_work(
     http: &Http,
     conn: &Connection,
@@ -622,6 +629,7 @@ async fn minute_work(
     phase: Phase,
     minute_ts: i64,
     now_fn: &dyn Fn() -> i64,
+    rules: &UniverseRules,
 ) {
     match watcher::tick(http, conn, log, minute_ts).await {
         Ok(_) => heartbeat(conn, "watcher", now_fn()),
@@ -637,6 +645,7 @@ async fn minute_work(
         minute_ts,
         threshold,
         settings.max_candidates_per_day,
+        rules,
     ) {
         Ok(rep) => {
             if rep.errors == 0 || rep.scored > 0 {
@@ -657,6 +666,7 @@ async fn minute_work(
 /// Everything the minute task does at `minute_ts` except the status write. `last_settle` is the time of the
 /// last settlement pass and `now_fn` the clock. A database error (e.g. reading the phase) is returned; the loop records it and
 /// tries again at the next minute.
+#[allow(clippy::too_many_arguments)]
 pub async fn minute_step(
     http: &Http,
     conn: &Connection,
@@ -665,10 +675,11 @@ pub async fn minute_step(
     minute_ts: i64,
     last_settle: &mut i64,
     now_fn: &dyn Fn() -> i64,
+    rules: &UniverseRules,
 ) -> Result<()> {
     let phase = phase(conn, now_fn())?;
     if phase.watching() {
-        minute_work(http, conn, log, settings, phase, minute_ts, now_fn).await;
+        minute_work(http, conn, log, settings, phase, minute_ts, now_fn, rules).await;
     }
     // Queued candidates time out in every phase, so none stays queued after the run window.
     if let Err(e) = candidates::expire_old(conn, log, now_fn()) {
@@ -686,6 +697,7 @@ async fn minute_loop(
     conn: Connection,
     log: Rc<EventLog>,
     settings: Settings,
+    rules: UniverseRules,
 ) -> Result<()> {
     let mut last_settle = 0;
     let mut minute_ts = minute_floor(now_ts()) + 60;
@@ -699,6 +711,7 @@ async fn minute_loop(
             minute_ts,
             &mut last_settle,
             &now_ts,
+            &rules,
         )
         .await
         {
@@ -909,6 +922,7 @@ pub async fn serve(settings: Settings, rules: UniverseRules) -> Result<()> {
                 conn,
                 log.clone(),
                 settings.clone(),
+                rules.clone(),
             ));
             let investigator = tokio::task::spawn_local(investigator_loop(
                 http.clone(),
