@@ -178,5 +178,15 @@ mini-mac: bare repo `~/Informed-PIT.git`, checkout `~/Informed-PIT` on branch `d
 `bash deploy/install.sh`: it builds the release binary, installs the systemd user unit `informed-pit.service`, creates
 `~/.config/informed-pit/env` (mode 600) with `PIT_DATA`, `PIT_DAILY_USD_CAP=5`, `PIT_RUN_USD_CAP=100` and an empty
 `ANTHROPIC_API_KEY=` if it does not exist yet (fill the key in separately; never commit that file), and
-enables and restarts the service. The service warms up for 24 h, then `informed-pit llm-smoke`, then
+enables and restarts the service.
+
+**If `~/.config/informed-pit/env` already exists (it does on mini-mac from run 1), the script leaves it alone, and
+systemd's `EnvironmentFile=` overrides the unit, so a stale value there beats the new defaults.** Edit it by hand
+before the first start so it contains exactly `ANTHROPIC_API_KEY=...`, `PIT_DATA=/home/<user>/informed-pit2-data`
+(absolute path; systemd does not expand `$HOME`), `PIT_DAILY_USD_CAP=5` and `PIT_RUN_USD_CAP=100`, with no NewsAPI
+line and mode 600. Then `systemctl --user daemon-reload` and `systemctl --user restart informed-pit`. The script
+prints the current `PIT_DATA` and caps from an existing file (never the key) and exits non-zero, without restarting
+the service, if `PIT_DATA` still ends with `informed-pit-data` (the run-1 directory).
+
+The service warms up for 24 h, then `informed-pit llm-smoke`, then
 `informed-pit start --confirm`. Logs: `journalctl --user -u informed-pit` and `$PIT_DATA/logs/`.
