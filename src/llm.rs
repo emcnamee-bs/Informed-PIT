@@ -433,6 +433,37 @@ impl<'a> Llm<'a> {
         .await
     }
 
+    /// [`Llm::json_call`] with an explicit Sonnet `effort` (`json_call` keeps the default, `medium`). Same
+    /// schema constraint, retry and recording.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn json_call_with_effort(
+        &self,
+        model: Model,
+        role: &'static str,
+        candidate_id: Option<i64>,
+        system: &str,
+        user: &str,
+        schema: Value,
+        max_tokens: u32,
+        effort: &'static str,
+    ) -> Result<(Value, CallMeta), LlmError> {
+        let opts = CallOpts {
+            effort: Some(effort),
+            ..CallOpts::default()
+        };
+        self.call_with_retry(
+            model,
+            role,
+            candidate_id,
+            system,
+            user,
+            Some(&schema),
+            max_tokens,
+            &opts,
+        )
+        .await
+    }
+
     /// A call with server tools (web search / fetch): the server runs the tool loop, the answer is the last
     /// text block parsed as JSON (no `output_config.format` is possible with tools). A `pause_turn` is resumed
     /// up to three times, each HTTP request being its own governed `llm_calls` row. Bad JSON is retried once

@@ -670,7 +670,7 @@ async fn pipeline(
                 now,
                 evidence_fp.clone(),
             )?;
-            review::review(llm, conn, id, &input)
+            review::review_v1(llm, conn, id, &input)
                 .await
                 .map_err(from_llm)?
         }
