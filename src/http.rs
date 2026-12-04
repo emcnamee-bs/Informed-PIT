@@ -1,27 +1,22 @@
-//! Shared HTTP layer. Every external call (Kalshi, RSS, NewsAPI.ai, Wayback, articles, Anthropic)
+//! Shared HTTP layer. Every external call (Kalshi, Bing RSS, Anthropic)
 //! goes through [`Http::send`], which enforces per-service spacing, retries transient failures
 //! with exponential backoff, logs every attempt and stores the final body.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::eventlog::EventLog;
-pub use crate::hostguard::HostGuard;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Service {
     Kalshi,
     Rss,
-    NewsApi,
-    Wayback,
-    Article,
     Anthropic,
 }
 
@@ -30,9 +25,6 @@ impl Service {
         match self {
             Service::Kalshi => "kalshi",
             Service::Rss => "rss",
-            Service::NewsApi => "newsapi",
-            Service::Wayback => "wayback",
-            Service::Article => "article",
             Service::Anthropic => "anthropic",
         }
     }
@@ -42,24 +34,13 @@ impl Service {
         match self {
             Service::Kalshi => Duration::from_millis(500),
             Service::Rss => Duration::from_millis(3000),
-            Service::Wayback => Duration::from_millis(1000),
-            Service::NewsApi => Duration::from_millis(1000),
-            Service::Anthropic | Service::Article => Duration::ZERO,
+            Service::Anthropic => Duration::ZERO,
         }
     }
 }
 
-const ALL_SERVICES: [Service; 6] = [
-    Service::Kalshi,
-    Service::Rss,
-    Service::NewsApi,
-    Service::Wayback,
-    Service::Article,
-    Service::Anthropic,
-];
+const ALL_SERVICES: [Service; 3] = [Service::Kalshi, Service::Rss, Service::Anthropic];
 
-/// Max concurrent article fetches.
-const ARTICLE_CONCURRENCY: usize = 2;
 /// Cap on a single backoff wait, including a server-supplied `Retry-After`.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Query parameter names whose values must never reach a log (compared lowercase).
@@ -102,10 +83,6 @@ pub enum HttpError {
     Exhausted { attempts: u32 },
     /// The request could not be built or cannot be replayed for a retry.
     BadRequest(String),
-    /// The host guard refused the URL (an article fetch aimed at a local, private or tailnet host).
-    Blocked(String),
-    /// The response declared a body larger than the byte limit of [`Http::send_capped`].
-    TooLarge { limit: usize },
 }
 
 impl fmt::Display for HttpError {
@@ -113,8 +90,6 @@ impl fmt::Display for HttpError {
         match self {
             HttpError::Exhausted { attempts } => write!(f, "gave up after {attempts} attempts"),
             HttpError::BadRequest(m) => write!(f, "bad request: {m}"),
-            HttpError::Blocked(m) => write!(f, "blocked host: {m}"),
-            HttpError::TooLarge { limit } => write!(f, "response body larger than {limit} bytes"),
         }
     }
 }
@@ -151,19 +126,13 @@ impl Gate {
 
 pub struct Http {
     client: reqwest::Client,
-    /// Client for [`Service::Article`]: follows no redirects (the caller re-checks every hop) and resolves
-    /// names through the host guard.
-    article_client: reqwest::Client,
-    guard: HostGuard,
     log: EventLog,
     gates: HashMap<Service, Gate>,
-    article_slots: Arc<Semaphore>,
     backoff_base: Duration,
 }
 
 impl Http {
-    /// Production spacings: Kalshi 500 ms, Rss 3 s, Wayback 1 s, NewsApi 1 s, Anthropic none,
-    /// Article none but at most 2 in flight.
+    /// Production spacings: Kalshi 500 ms, Rss 3 s, Anthropic none.
     pub fn new(log: EventLog) -> Http {
         let spacing = ALL_SERVICES
             .iter()
@@ -183,28 +152,16 @@ impl Http {
                 )
             })
             .collect();
-        let guard = HostGuard::strict();
         Http {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .user_agent(USER_AGENT)
                 .build()
                 .expect("reqwest client"),
-            article_client: article_client(&guard),
-            guard,
             log,
             gates,
-            article_slots: Arc::new(Semaphore::new(ARTICLE_CONCURRENCY)),
             backoff_base: Duration::from_secs(1),
         }
-    }
-
-    /// Replace the host guard for article fetches (default: [`HostGuard::strict`]). Tests use
-    /// [`HostGuard::allowing_loopback`] to reach a mock server.
-    pub fn with_article_guard(mut self, guard: HostGuard) -> Http {
-        self.article_client = article_client(&guard);
-        self.guard = guard;
-        self
     }
 
     /// Override the backoff base (default 1 s, so waits are 2 s, 4 s, 8 s ...). For tests.
@@ -227,60 +184,21 @@ impl Http {
         req: reqwest::RequestBuilder,
         ctx: CallCtx,
     ) -> Result<HttpResult, HttpError> {
-        self.send_capped(svc, req, ctx, None).await
-    }
-
-    /// [`Http::send`] with a limit on the response body. With `Some(limit)`, a response whose
-    /// `Content-Length` is over `limit` is refused ([`HttpError::TooLarge`], nothing stored); otherwise the
-    /// body is read as a stream and cut at `limit` bytes (after decompression), and only that part is
-    /// returned and stored.
-    ///
-    /// [`Service::Article`] requests are checked by the host guard first ([`HttpError::Blocked`]) and are
-    /// sent by a client that does not follow redirects: a 3xx comes back as an ordinary result and the caller
-    /// sends the next hop through here, so every hop is checked.
-    pub async fn send_capped(
-        &self,
-        svc: Service,
-        req: reqwest::RequestBuilder,
-        ctx: CallCtx,
-        max_bytes: Option<usize>,
-    ) -> Result<HttpResult, HttpError> {
         let request = req
             .build()
             .map_err(|e| HttpError::BadRequest(e.without_url().to_string()))?;
         let max_attempts = ctx.max_attempts.max(1);
         let url_for_log = redact_url(request.url());
-        if svc == Service::Article {
-            if let Err(reason) = self.guard.check_url(request.url()).await {
-                self.log.log(
-                    "http_blocked",
-                    ctx.candidate_id,
-                    json!({"service": svc.as_str(), "label": ctx.label, "url": url_for_log, "reason": reason}),
-                );
-                return Err(HttpError::Blocked(reason));
-            }
-        }
 
         for attempt in 1..=max_attempts {
             let attempt_req = request
                 .try_clone()
                 .ok_or_else(|| HttpError::BadRequest("request body cannot be replayed".into()))?;
 
-            let _permit = if svc == Service::Article {
-                Some(
-                    self.article_slots
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .expect("semaphore never closed"),
-                )
-            } else {
-                None
-            };
             self.gates[&svc].wait().await;
 
             let started = Instant::now();
-            let outcome = self.attempt(svc, attempt_req, max_bytes).await;
+            let outcome = self.attempt(attempt_req).await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let is_last = attempt == max_attempts;
 
@@ -297,7 +215,6 @@ impl Http {
                 // An Anthropic request that failed on the network or timed out may still have been run (and
                 // billed): it is not sent again (ruling R24). 429 and 5xx answers are retried as usual.
                 Outcome::Network(_) => (None, None, svc != Service::Anthropic),
-                Outcome::TooLarge { status } => (Some(*status), None, false),
             };
 
             let mut payload = json!({
@@ -355,29 +272,13 @@ impl Http {
                     self.log.log("http", ctx.candidate_id, payload);
                     return Err(HttpError::Exhausted { attempts: attempt });
                 }
-                Outcome::TooLarge { .. } => {
-                    let limit = max_bytes.unwrap_or_default();
-                    payload["error"] = json!(format!("content-length over the {limit} byte limit"));
-                    self.log.log("http", ctx.candidate_id, payload);
-                    return Err(HttpError::TooLarge { limit });
-                }
             }
         }
         unreachable!("loop returns on the last attempt")
     }
 
-    async fn attempt(
-        &self,
-        svc: Service,
-        req: reqwest::Request,
-        max_bytes: Option<usize>,
-    ) -> Outcome {
-        let client = if svc == Service::Article {
-            &self.article_client
-        } else {
-            &self.client
-        };
-        let mut resp = match client.execute(req).await {
+    async fn attempt(&self, req: reqwest::Request) -> Outcome {
+        let resp = match self.client.execute(req).await {
             Ok(r) => r,
             Err(e) => return Outcome::Network(redact_error(&e)),
         };
@@ -394,32 +295,9 @@ impl Http {
             .iter()
             .filter_map(|(k, v)| Some((k.as_str().to_lowercase(), v.to_str().ok()?.to_string())))
             .collect();
-        let body = match max_bytes {
-            None => match resp.bytes().await {
-                Ok(b) => b,
-                Err(e) => return Outcome::Network(redact_error(&e)),
-            },
-            Some(limit) => {
-                if resp.content_length().is_some_and(|n| n > limit as u64) {
-                    return Outcome::TooLarge { status };
-                }
-                let mut buf: Vec<u8> = Vec::new();
-                loop {
-                    match resp.chunk().await {
-                        Ok(Some(chunk)) => {
-                            let room = limit - buf.len();
-                            if chunk.len() >= room {
-                                buf.extend_from_slice(&chunk[..room]);
-                                break;
-                            }
-                            buf.extend_from_slice(&chunk);
-                        }
-                        Ok(None) => break,
-                        Err(e) => return Outcome::Network(redact_error(&e)),
-                    }
-                }
-                Bytes::from(buf)
-            }
+        let body = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => return Outcome::Network(redact_error(&e)),
         };
         Outcome::Response {
             status,
@@ -433,24 +311,7 @@ impl Http {
 
 const USER_AGENT: &str = "informed-pit/0.1 (paper-trading research)";
 
-/// The article client: no automatic redirects, names resolved through `guard`.
-fn article_client(guard: &HostGuard) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .user_agent(USER_AGENT)
-        .redirect(reqwest::redirect::Policy::none())
-        // A proxy would resolve the name itself and bypass the host guard.
-        .no_proxy()
-        .dns_resolver(Arc::new(guard.resolver()))
-        .build()
-        .expect("reqwest client")
-}
-
 enum Outcome {
-    /// The declared `Content-Length` is over the limit; nothing was read.
-    TooLarge {
-        status: u16,
-    },
     Response {
         status: u16,
         retry_after: Option<Duration>,

@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/Informed-PIT
 EnvironmentFile=%h/.config/informed-pit/env
-Environment=PIT_DATA=%h/informed-pit-data
+Environment=PIT_DATA=%h/informed-pit2-data
 ExecStart=%h/Informed-PIT/target/release/informed-pit run
 Restart=on-failure
 RestartSec=30

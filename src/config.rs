@@ -7,14 +7,13 @@ use std::path::PathBuf;
 pub struct Settings {
     pub data_dir: PathBuf,
     pub anthropic_key: Option<String>,
-    pub newsapi_key: Option<String>,
     pub score_threshold: f64,
     pub daily_usd_cap: f64,
     pub run_usd_cap: f64,
     pub max_candidates_per_day: u32,
 }
 
-// Debug is manual so the API keys can never end up in a log line.
+// Debug is manual so the API key can never end up in a log line.
 impl fmt::Debug for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Settings")
@@ -23,7 +22,6 @@ impl fmt::Debug for Settings {
                 "anthropic_key",
                 &self.anthropic_key.as_ref().map(|_| "<set>"),
             )
-            .field("newsapi_key", &self.newsapi_key.as_ref().map(|_| "<set>"))
             .field("score_threshold", &self.score_threshold)
             .field("daily_usd_cap", &self.daily_usd_cap)
             .field("run_usd_cap", &self.run_usd_cap)
@@ -55,15 +53,14 @@ impl Settings {
                 .or_else(|| non_empty("USERPROFILE"))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            home.join("informed-pit-data")
+            home.join("informed-pit2-data")
         });
         Settings {
             data_dir,
             anthropic_key: non_empty("ANTHROPIC_API_KEY"),
-            newsapi_key: non_empty("NEWSAPI_AI_KEY"),
             score_threshold: num("PIT_SCORE_THRESHOLD", 80.0),
-            daily_usd_cap: num("PIT_DAILY_USD_CAP", 3.0),
-            run_usd_cap: num("PIT_RUN_USD_CAP", 60.0),
+            daily_usd_cap: num("PIT_DAILY_USD_CAP", 5.0),
+            run_usd_cap: num("PIT_RUN_USD_CAP", 100.0),
             max_candidates_per_day: non_empty("PIT_MAX_CANDIDATES_PER_DAY")
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(30),
@@ -87,11 +84,11 @@ mod tests {
     #[test]
     fn defaults() {
         let s = Settings::from_lookup(lookup(&[("HOME", "/home/x")]));
-        assert_eq!(s.data_dir, PathBuf::from("/home/x/informed-pit-data"));
-        assert!(s.anthropic_key.is_none() && s.newsapi_key.is_none());
+        assert_eq!(s.data_dir, PathBuf::from("/home/x/informed-pit2-data"));
+        assert!(s.anthropic_key.is_none());
         assert_eq!(s.score_threshold, 80.0);
-        assert_eq!(s.daily_usd_cap, 3.0);
-        assert_eq!(s.run_usd_cap, 60.0);
+        assert_eq!(s.daily_usd_cap, 5.0);
+        assert_eq!(s.run_usd_cap, 100.0);
         assert_eq!(s.max_candidates_per_day, 30);
     }
 
@@ -108,18 +105,15 @@ mod tests {
         assert_eq!(s.data_dir, PathBuf::from("/d"));
         assert_eq!(s.anthropic_key.as_deref(), Some("sk-secret"));
         assert_eq!(s.score_threshold, 70.5);
-        assert_eq!(s.daily_usd_cap, 3.0);
-        assert_eq!(s.run_usd_cap, 60.0);
+        assert_eq!(s.daily_usd_cap, 5.0);
+        assert_eq!(s.run_usd_cap, 100.0);
         assert_eq!(s.max_candidates_per_day, 12);
     }
 
     #[test]
     fn debug_never_shows_keys() {
-        let s = Settings::from_lookup(lookup(&[
-            ("ANTHROPIC_API_KEY", "sk-secret"),
-            ("NEWSAPI_AI_KEY", "news-secret"),
-        ]));
+        let s = Settings::from_lookup(lookup(&[("ANTHROPIC_API_KEY", "sk-secret")]));
         let d = format!("{s:?}");
-        assert!(!d.contains("sk-secret") && !d.contains("news-secret"));
+        assert!(!d.contains("sk-secret"));
     }
 }

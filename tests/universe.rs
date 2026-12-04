@@ -565,3 +565,39 @@ async fn one_category_lookup_per_series_and_cached_across_runs() {
         assert_eq!(plan.series_looked_up, 1);
     }
 }
+
+#[test]
+fn tag_for_prefers_prefix_then_category() {
+    let r = rules();
+    assert_eq!(
+        universe::tag_for(&r, "KXANTHSHARE-26DEC", None),
+        "data_feed"
+    );
+    assert_eq!(universe::tag_for(&r, "KXHORMUZWEEKLY", None), "tracker");
+    // A prefix match wins over the category.
+    assert_eq!(
+        universe::tag_for(&r, "KXHORMUZWEEKLY", Some("Science and Technology")),
+        "tracker"
+    );
+    assert_eq!(
+        universe::tag_for(&r, "KXUNKNOWN", Some("science and technology")),
+        "data_feed"
+    );
+    assert_eq!(universe::tag_for(&r, "KXUNKNOWN", Some("Politics")), "news");
+    assert_eq!(universe::tag_for(&r, "KXUNKNOWN", None), "news");
+}
+
+#[test]
+fn toml_without_series_tags_still_parses() {
+    let r: UniverseRules = "allow_categories = [\"Politics\"]
+"
+    .parse()
+    .unwrap();
+    assert!(r.series_tags.data_feed.is_empty());
+    assert!(r.series_tags.tracker.is_empty());
+    assert!(r.series_tags.data_feed_categories.is_empty());
+    assert_eq!(
+        universe::tag_for(&r, "KXANTHSHARE", Some("Politics")),
+        "news"
+    );
+}

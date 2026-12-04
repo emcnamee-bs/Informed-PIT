@@ -12,7 +12,9 @@ use informed_pit::http::Http;
 use informed_pit::investigate::Deps;
 use informed_pit::kalshi::Client;
 use informed_pit::news::NewsEndpoints;
+use informed_pit::policy::Policy;
 use informed_pit::run::{self, Phase, SettledTrade};
+use informed_pit::universe::UniverseRules;
 use informed_pit::{report, status};
 use rusqlite::{params, Connection};
 use serde_json::Value;
@@ -44,6 +46,11 @@ fn fx() -> Fx {
     }
 }
 
+/// Minimal universe rules (no series tags): every candidate is tagged `news`.
+fn rules() -> UniverseRules {
+    "allow_categories = []".parse().unwrap()
+}
+
 fn started() -> Fx {
     let f = fx();
     run::start(&f.conn, &f.log, START).unwrap();
@@ -59,21 +66,25 @@ fn candidate(conn: &Connection, id: i64, event: &str, status: &str, created: i64
     .unwrap();
 }
 
-fn review(conn: &Connection, candidate_id: i64, branch: &str, ts: i64) {
-    conn.execute(
-        "INSERT INTO sonnet_reviews (candidate_id, ts, decision, branch) VALUES (?1, ?2, 'x', ?3)",
-        params![candidate_id, ts, branch],
-    )
-    .unwrap();
+/// An open P0 paper trade; returns its id.
+fn trade(conn: &Connection, candidate_id: i64, event: &str, contracts: i64, opened: i64) -> i64 {
+    trade_for(conn, "P0", candidate_id, event, contracts, opened)
 }
 
-/// An open paper trade; returns its id.
-fn trade(conn: &Connection, candidate_id: i64, event: &str, contracts: i64, opened: i64) -> i64 {
+/// An open paper trade for `policy`; returns its id.
+fn trade_for(
+    conn: &Connection,
+    policy: &str,
+    candidate_id: i64,
+    event: &str,
+    contracts: i64,
+    opened: i64,
+) -> i64 {
     conn.execute(
-        "INSERT INTO paper_trades (candidate_id, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
+        "INSERT INTO paper_trades (candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
                                    levels_json, close_ts, opened_ts)
-         VALUES (?1, ?2, ?2 || '-M', 'yes', ?3, ?3 * 60, 0, 60, '[]', ?4 + 86400, ?4)",
-        params![candidate_id, event, contracts, opened],
+         VALUES (?1, ?5, ?2, ?2 || '-M', 'yes', ?3, ?3 * 60, 0, 60, '[]', ?4 + 86400, ?4)",
+        params![candidate_id, event, contracts, opened, policy],
     )
     .unwrap();
     conn.last_insert_rowid()
@@ -116,48 +127,207 @@ fn st(trades: &[(&str, i64, i64)]) -> Vec<SettledTrade> {
         .collect()
 }
 
+/// A `policy_decisions` row (`prefilter_ok` only matters for P1's row).
+fn pdec(
+    conn: &Connection,
+    candidate_id: i64,
+    policy: &str,
+    ts: i64,
+    prefilter_ok: Option<i64>,
+    decision: &str,
+) {
+    conn.execute(
+        "INSERT INTO policy_decisions (candidate_id, policy, ts, prefilter_ok, decision) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![candidate_id, policy, ts, prefilter_ok, decision],
+    )
+    .unwrap();
+}
+
 #[test]
 fn funnel_counts() {
     let f = started();
     let c = &f.conn;
-    // Before the run: not counted.
-    candidate(c, 99, "EV0", "explained", START - DAY);
-    review(c, 99, "unexplained", START - DAY + 100);
-    // 2 explained (Sonnet audits them: not "to Sonnet"), 3 unexplained reviewed by Sonnet, 1 of them bought.
-    candidate(c, 1, "EV1", "explained", START + 100);
-    candidate(c, 2, "EV2", "explained", START + 200);
-    review(c, 1, "explained", START + 150);
-    candidate(c, 3, "EV3", "bought", START + 300);
-    candidate(c, 4, "EV4", "no_buy", START + 400);
-    candidate(c, 5, "EV5", "no_buy", START + 500);
-    for id in [3, 4, 5] {
-        review(c, id, "unexplained", START + 100 * id + 50);
+    // Before the run: not counted anywhere in the funnel.
+    candidate(c, 99, "EV0", "decided", START - DAY);
+    pdec(c, 99, "P1", START - DAY + 10, Some(1), "buy");
+    // Five decided candidates in the window: P1's prefilter passes for 3 of them, P3 buys one, P0 and P1 one each.
+    for (id, ok) in [(1, 0), (2, 0), (3, 1), (4, 1), (5, 1)] {
+        candidate(c, id, &format!("EV{id}"), "decided", START + 100 * id);
+        pdec(c, id, "P1", START + 100 * id + 10, Some(ok), "no_buy");
+        pdec(c, id, "P3", START + 100 * id + 20, None, "no_buy");
     }
-    // A retried candidate reviewed twice still counts once.
-    review(c, 4, "unexplained", START + 900);
-    trade(c, 3, "EV3", 25, START + 360);
+    // A queued, a stale and a failed candidate.
+    candidate(c, 6, "EV6", "queued", START + 600);
+    candidate(c, 7, "EV7", "stale", START + 700);
+    candidate(c, 8, "EV8", "failed", START + 800);
+    c.execute(
+        "UPDATE policy_decisions SET decision = 'buy' WHERE candidate_id = 3 AND policy = 'P3'",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE policy_decisions SET decision = 'buy' WHERE candidate_id = 4 AND policy = 'P1'",
+        [],
+    )
+    .unwrap();
+    pdec(c, 1, "P0", START + 130, None, "buy");
+    trade_for(c, "P3", 3, "EV3", 25, START + 360);
+    trade_for(c, "P0", 1, "EV1", 25, START + 140);
 
     let s = status::build(c, &f.settings, START + 3600).unwrap();
     assert_eq!(
         s["funnel"],
-        serde_json::json!({"math_pit": 5, "to_sonnet": 3, "paper_buys": 1})
+        serde_json::json!({"math_pit": 8, "prefilter_passed": 3, "p3_buys": 1})
     );
     let day = &s["series"]["days"][0];
     assert_eq!(
-        (&day["math_pit"], &day["to_sonnet"], &day["paper_buys"]),
-        (&Value::from(5), &Value::from(3), &Value::from(1))
+        (&day["math_pit"], &day["prefilter_passed"], &day["p3_buys"]),
+        (&Value::from(8), &Value::from(3), &Value::from(1))
     );
-    assert_eq!(s["today"]["unexplained"], 3);
-    assert_eq!(s["today"]["explained"], 2);
-    assert_eq!(s["today"]["bought"], 1);
+    assert!(day.get("to_sonnet").is_none() && day.get("paper_buys").is_none());
+    assert_eq!(
+        s["today"],
+        serde_json::json!({
+            "candidates": 8,
+            "decided": 5,
+            "stale": 1,
+            "failed": 1,
+            "queued": 1,
+            "bought_by_policy": {"P0": 1, "P1": 1, "P2": 0, "P3": 1},
+            "dedup_suppressed": 0
+        })
+    );
+}
+
+#[test]
+fn spend_counts_searches() {
+    let f = started();
+    let c = &f.conn;
+    let call = |ts: i64, searches: i64| {
+        c.execute(
+            "INSERT INTO llm_calls (ts, role, model_requested, status, search_count) VALUES (?1, 'r', 'claude-sonnet-5-5', 'ok', ?2)",
+            params![ts, searches],
+        )
+        .unwrap();
+    };
+    call(START - 100, 4); // before the run (and on the previous UTC day): in neither sum
+    call(START + 100, 2);
+    call(START + 200, 0);
+    call(START + DAY + 100, 3); // next UTC day
+    let s = status::build(c, &f.settings, START + DAY + 600).unwrap();
+    assert_eq!(s["spend"]["searches_today"], 3);
+    assert_eq!(s["spend"]["searches_run"], 5);
+    assert_eq!(s["search_allowed"], true);
+}
+
+#[test]
+fn labels_counts_by_label_and_pass_status() {
+    let f = started();
+    let c = &f.conn;
+    let pass = |cand: i64, n: i64, status: &str, explained: Option<i64>| {
+        c.execute(
+            "INSERT INTO labels (candidate_id, pass, due_ts, status, explained) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![cand, n, START + n * 3600, status, explained],
+        )
+        .unwrap();
+    };
+    // 1: the search review explained it. 2: three answered passes, none explains. 3: passes outstanding.
+    // 4: a pass explains it (timing unknown -> explained_later). 99: before the run, not counted.
+    for id in [1, 2, 3, 4] {
+        candidate(c, id, &format!("EV{id}"), "decided", START + 100 * id);
+    }
+    candidate(c, 99, "EV99", "decided", START - DAY);
+    // Explained at review counts only with a URL-bearing explaining source.
+    c.execute(
+        "INSERT INTO sonnet_reviews (candidate_id, ts, decision, kind, explained_by_public_info, sources_json)
+         VALUES (1, ?1, 'no_buy', 'search', 1, ?2)",
+        params![
+            START + 150,
+            serde_json::json!({"explaining": [{"url": "https://news.example/1", "title": "One"}], "other": []})
+                .to_string()
+        ],
+    )
+    .unwrap();
+    for n in 1..=3 {
+        pass(2, n, "ok", Some(0));
+    }
+    pass(3, 1, "pending", None);
+    pass(3, 2, "cap_deferred", None);
+    pass(3, 3, "pending", None);
+    pass(4, 1, "ok", Some(1));
+    pass(99, 1, "pending", None);
+
+    let s = status::build(c, &f.settings, START + 3600).unwrap();
+    assert_eq!(
+        s["labels"],
+        serde_json::json!({
+            "explained_at_review": 1,
+            "explained_before_move": 0,
+            "explained_later": 1,
+            "never_explained": 1,
+            "incomplete": 1,
+            "passes_pending": 2,
+            "passes_deferred": 1
+        })
+    );
+}
+
+#[test]
+fn policies_series_sums_per_policy() {
+    let f = started();
+    let c = &f.conn;
+    candidate(c, 1, "EV1", "decided", START + 100);
+    candidate(c, 2, "EV2", "decided", START + 200);
+    let t1 = trade_for(c, "P1", 1, "EV1", 25, START + 300);
+    let t2 = trade_for(c, "P2", 2, "EV2", 10, START + 400);
+    trade_for(c, "P0", 1, "EV1", 5, START + 500); // stays open
+    settle(c, t1, 100, START + 3600);
+    settle(c, t2, -50, START + DAY + 60);
+
+    let s = status::build(c, &f.settings, START + DAY + 600).unwrap();
+    let days = s["series"]["days"].as_array().unwrap();
+    assert_eq!(days.len(), 2);
+    assert_eq!(
+        days[0]["pnl_cum_c_by_policy"],
+        serde_json::json!({"P0": 0, "P1": 100, "P2": 0, "P3": 0})
+    );
+    assert_eq!(
+        days[1]["pnl_cum_c_by_policy"],
+        serde_json::json!({"P0": 0, "P1": 100, "P2": -50, "P3": 0})
+    );
+    // The single-policy fields are P3's (no P3 trades here).
+    assert_eq!(days[1]["pnl_cum_c"], 0);
+
+    let p = s["policies"].as_array().unwrap();
+    let names: Vec<_> = p.iter().map(|x| x["policy"].as_str().unwrap()).collect();
+    assert_eq!(names, ["P0", "P1", "P2", "P3"]);
+    let row = |i: usize| {
+        (
+            p[i]["settled"].as_i64().unwrap(),
+            p[i]["open"].as_i64().unwrap(),
+            p[i]["voids"].as_i64().unwrap(),
+            p[i]["pnl_c"].as_i64().unwrap(),
+        )
+    };
+    assert_eq!(row(0), (0, 1, 0, 0));
+    assert_eq!(row(1), (1, 0, 0, 100));
+    assert_eq!(row(2), (1, 0, 0, -50));
+    assert_eq!(row(3), (0, 0, 0, 0));
+    assert_eq!(p[1]["verdict"]["pnl_c"], 100);
+    assert_eq!(s["verdicts"]["P2"]["pnl_c"], -50);
+    assert_eq!(s["verdict"], s["verdicts"]["P3"]);
+    // Totals stay all-policy.
+    assert_eq!(s["trades"]["settled"], 2);
+    assert_eq!(s["trades"]["pnl_c"], 50);
+    assert_eq!(s["trades"]["open"], 1);
 }
 
 #[test]
 fn series_net_after_costs() {
     let f = started();
     let c = &f.conn;
-    candidate(c, 1, "EV1", "bought", START + 100);
-    let t = trade(c, 1, "EV1", 25, START + 200);
+    candidate(c, 1, "EV1", "decided", START + 100);
+    let t = trade_for(c, "P3", 1, "EV1", 25, START + 200);
     settle(c, t, 500, START + 3600);
     llm_spend(c, 1.25, START + 50);
     llm_spend(c, 0.75, START + 60);
@@ -178,7 +348,7 @@ fn series_net_after_costs() {
 fn open_position_marked_to_mid() {
     let f = started();
     let c = &f.conn;
-    candidate(c, 1, "EV1", "bought", START + 100);
+    candidate(c, 1, "EV1", "decided", START + 100);
     // 25 yes at 60c (cost 1500c); the market's mid is 70 later that day.
     trade(c, 1, "EV1", 25, START + 200);
     c.execute(
@@ -212,7 +382,7 @@ fn phase_transitions() {
         run::phase(c, START + 30 * DAY - 1).unwrap(),
         Phase::Active { day: 30 }
     );
-    candidate(c, 1, "EV1", "bought", START + 100);
+    candidate(c, 1, "EV1", "decided", START + 100);
     let t = trade(c, 1, "EV1", 10, START + 200);
     assert_eq!(
         run::phase(c, START + 30 * DAY).unwrap(),
@@ -221,8 +391,16 @@ fn phase_transitions() {
     settle(c, t, -100, START + 31 * DAY);
     assert_eq!(run::phase(c, START + 31 * DAY).unwrap(), Phase::Finished);
     // The verdict is final only once finished.
-    assert!(run::load_verdict(c, START + 29 * DAY).unwrap().provisional);
-    assert!(!run::load_verdict(c, START + 32 * DAY).unwrap().provisional);
+    assert!(
+        run::load_verdict(c, Policy::P0, START + 29 * DAY)
+            .unwrap()
+            .provisional
+    );
+    assert!(
+        !run::load_verdict(c, Policy::P0, START + 32 * DAY)
+            .unwrap()
+            .provisional
+    );
 }
 
 #[test]
@@ -348,8 +526,11 @@ fn status_has_all_keys() {
             "today",
             "trades",
             "verdict",
+            "verdicts",
+            "policies",
+            "labels",
+            "search_allowed",
             "spend",
-            "newsapi",
             "funnel",
             "series",
             "score_hist",
@@ -363,9 +544,10 @@ fn status_has_all_keys() {
             "watcher",
             "scorer",
             "rss",
-            "newsapi",
             "haiku",
             "sonnet",
+            "search",
+            "labeller",
             "settlement"
         ])
     );
@@ -373,45 +555,75 @@ fn status_has_all_keys() {
         keys(&s["today"]),
         set(&[
             "candidates",
-            "explained",
-            "unexplained",
-            "bought",
-            "no_buy",
+            "decided",
             "stale",
             "failed",
-            "cap_skipped",
+            "queued",
+            "bought_by_policy",
             "dedup_suppressed"
         ])
+    );
+    assert_eq!(
+        keys(&s["today"]["bought_by_policy"]),
+        set(&["P0", "P1", "P2", "P3"])
     );
     assert_eq!(
         keys(&s["trades"]),
         set(&["open", "settled", "voids", "pnl_c"])
     );
+    let verdict_keys = set(&[
+        "label",
+        "n",
+        "voids",
+        "events",
+        "pnl_c",
+        "mean_c_per_contract",
+        "ci_lo",
+        "ci_hi",
+        "provisional",
+    ]);
+    assert_eq!(keys(&s["verdict"]), verdict_keys);
+    assert_eq!(keys(&s["verdicts"]), set(&["P0", "P1", "P2", "P3"]));
+    for p in ["P0", "P1", "P2", "P3"] {
+        assert_eq!(keys(&s["verdicts"][p]), verdict_keys, "{p}");
+    }
+    let policies = s["policies"].as_array().unwrap();
+    assert_eq!(policies.len(), 4);
+    for (row, name) in policies.iter().zip(["P0", "P1", "P2", "P3"]) {
+        assert_eq!(
+            keys(row),
+            set(&["policy", "settled", "open", "voids", "pnl_c", "verdict"])
+        );
+        assert_eq!(row["policy"], name);
+        assert_eq!(keys(&row["verdict"]), verdict_keys);
+    }
     assert_eq!(
-        keys(&s["verdict"]),
+        keys(&s["labels"]),
         set(&[
-            "label",
-            "n",
-            "voids",
-            "events",
-            "pnl_c",
-            "mean_c_per_contract",
-            "ci_lo",
-            "ci_hi",
-            "provisional"
+            "explained_at_review",
+            "explained_before_move",
+            "explained_later",
+            "never_explained",
+            "incomplete",
+            "passes_pending",
+            "passes_deferred"
         ])
     );
     assert_eq!(
         keys(&s["spend"]),
-        set(&["today_usd", "run_usd", "day_cap", "run_cap"])
+        set(&[
+            "today_usd",
+            "run_usd",
+            "day_cap",
+            "run_cap",
+            "searches_today",
+            "searches_run"
+        ])
     );
-    assert_eq!(
-        keys(&s["newsapi"]),
-        set(&["tokens_remaining", "fallbacks_today", "tokens_today"])
-    );
+    assert!(s["search_allowed"].is_boolean());
     assert_eq!(
         keys(&s["funnel"]),
-        set(&["math_pit", "to_sonnet", "paper_buys"])
+        set(&["math_pit", "prefilter_passed", "p3_buys"])
     );
     assert_eq!(keys(&s["series"]), set(&["days"]));
     assert_eq!(
@@ -419,9 +631,10 @@ fn status_has_all_keys() {
         set(&[
             "date",
             "math_pit",
-            "to_sonnet",
-            "paper_buys",
+            "prefilter_passed",
+            "p3_buys",
             "pnl_cum_c",
+            "pnl_cum_c_by_policy",
             "open_mtm_c",
             "win_rate_cum",
             "pnl_per_contract_cum_c",
@@ -431,10 +644,81 @@ fn status_has_all_keys() {
             "net_after_costs_cum_c"
         ])
     );
+    assert_eq!(
+        keys(&s["series"]["days"][0]["pnl_cum_c_by_policy"]),
+        set(&["P0", "P1", "P2", "P3"])
+    );
     assert_eq!(s["phase"], "active");
     assert_eq!(s["day"], 1);
-    assert_eq!(s["newsapi"]["tokens_remaining"], 2000);
     assert_eq!(s["updated_ts"], START + 600);
+}
+
+/// An `llm_calls` row for the light tests.
+fn llm_row(conn: &Connection, ts: i64, model: &str, status: &str, search_count: i64) {
+    conn.execute(
+        "INSERT INTO llm_calls (ts, role, model_requested, status, search_count) VALUES (?1, 'r', ?2, ?3, ?4)",
+        params![ts, model, status, search_count],
+    )
+    .unwrap();
+}
+
+#[test]
+fn search_light_warns_on_failed_tool_call() {
+    let f = fx();
+    let c = &f.conn;
+    let now = START;
+    // No tool calls in the last hour: idle is ok.
+    let s = status::build(c, &f.settings, now).unwrap();
+    assert_eq!(s["lights"]["search"], "ok");
+    // One ok tool call and one api_error tool call; a failed call without a search does not count.
+    llm_row(c, now - 120, "claude-sonnet-5-5", "ok", 1);
+    llm_row(c, now - 60, "claude-sonnet-5-5", "api_error", 2);
+    llm_row(c, now - 30, "claude-sonnet-5-5", "api_error", 0);
+    llm_row(c, now - 2 * 3600, "claude-sonnet-5-5", "api_error", 1); // an hour or more ago
+    let s = status::build(c, &f.settings, now).unwrap();
+    assert_eq!(s["lights"]["search"], "warn");
+    assert_eq!(s["lights"]["sonnet"], "warn");
+}
+
+#[test]
+fn pause_turn_is_a_success_for_the_search_and_sonnet_lights() {
+    let f = fx();
+    let c = &f.conn;
+    let now = START;
+    llm_row(c, now - 60, "claude-sonnet-5-5", "pause_turn", 1);
+    let s = status::build(c, &f.settings, now).unwrap();
+    assert_eq!(s["lights"]["search"], "ok");
+    assert_eq!(s["lights"]["sonnet"], "ok");
+    // Only failures in the last hour: down.
+    let g = fx();
+    llm_row(&g.conn, now - 60, "claude-sonnet-5-5", "http_error", 1);
+    let s = status::build(&g.conn, &g.settings, now).unwrap();
+    assert_eq!(s["lights"]["search"], "down");
+}
+
+#[test]
+fn labeller_light_off_when_paused() {
+    let f = started();
+    let c = &f.conn;
+    let now = START + 3600;
+    // Active, no heartbeat yet: down. With a recent heartbeat: ok. Stale beyond 3 periods: warn.
+    let light = |at: i64| status::build(c, &f.settings, at).unwrap()["lights"]["labeller"].clone();
+    assert_eq!(light(now), "down");
+    run::kv_set(c, "hb:labeller", &(now - 30).to_string()).unwrap();
+    assert_eq!(light(now), "ok");
+    assert_eq!(light(now + 200), "warn");
+    // Paused: the labeller writes no heartbeat, but that is not an outage.
+    run::set_paused(c, &f.log, f.dir.path(), true, now).unwrap();
+    assert_eq!(light(now + 5000), "off");
+    run::set_paused(c, &f.log, f.dir.path(), false, now).unwrap();
+    // Before the run starts: off.
+    let g = fx();
+    let s = status::build(&g.conn, &g.settings, START).unwrap();
+    assert_eq!(s["lights"]["labeller"], "off");
+    // After the run is finished (nothing open): off.
+    let s = status::build(c, &f.settings, START + 31 * DAY).unwrap();
+    assert_eq!(s["phase"], "finished");
+    assert_eq!(s["lights"]["labeller"], "off");
 }
 
 #[test]
@@ -442,26 +726,21 @@ fn missing_keys_show_on_the_lights_while_active() {
     let f = started();
     let now = START + 600;
     let l = status::build(&f.conn, &f.settings, now).unwrap()["lights"].clone();
-    assert_eq!(s3(&l), ("down", "down", "off"), "no keys, run active");
+    assert_eq!(s2(&l), ("down", "down"), "no keys, run active");
 
     let data = f.dir.path().to_string_lossy().into_owned();
     let keyed = Settings::from_lookup(|k| match k {
         "PIT_DATA" => Some(data.clone()),
         "ANTHROPIC_API_KEY" => Some("sk-ant-x".into()),
-        "NEWSAPI_AI_KEY" => Some("nk".into()),
         _ => None,
     });
     let l = status::build(&f.conn, &keyed, now).unwrap()["lights"].clone();
-    assert_eq!(s3(&l), ("ok", "ok", "ok"), "keys set, idle");
+    assert_eq!(s2(&l), ("ok", "ok"), "key set, idle");
 }
 
-/// `(haiku, sonnet, newsapi)` lights.
-fn s3(l: &Value) -> (&str, &str, &str) {
-    (
-        l["haiku"].as_str().unwrap(),
-        l["sonnet"].as_str().unwrap(),
-        l["newsapi"].as_str().unwrap(),
-    )
+/// `(haiku, sonnet)` lights.
+fn s2(l: &Value) -> (&str, &str) {
+    (l["haiku"].as_str().unwrap(), l["sonnet"].as_str().unwrap())
 }
 
 #[test]
@@ -507,12 +786,11 @@ fn status_lights_and_hist() {
             &Value::from("down")
         )
     );
-    // No NewsAPI.ai key: its light is off. No Anthropic key but the run is not active: judged on activity.
+    // No Anthropic key but the run is not active: judged on activity.
     assert_eq!(
-        (&l["rss"], &l["newsapi"], &l["haiku"], &l["sonnet"]),
+        (&l["rss"], &l["haiku"], &l["sonnet"]),
         (
             &Value::from("warn"),
-            &Value::from("off"),
             &Value::from("ok"),
             &Value::from("down")
         )
@@ -576,34 +854,130 @@ fn no_investigation_outside_active_run() {
 }
 
 #[test]
-fn cap_hit_expires_queue_as_cap_skipped() {
+fn search_allowed_false_at_80_percent() {
+    let f = started();
+    let c = &f.conn;
+    let now = START + 3600;
+    assert_eq!(f.settings.daily_usd_cap, 5.0);
+    assert_eq!(f.settings.run_usd_cap, 100.0);
+    llm_spend(c, 3.99, now - 100);
+    assert!(run::search_allowed(c, &f.settings, now).unwrap());
+    llm_spend(c, 0.02, now - 50);
+    assert!(
+        !run::search_allowed(c, &f.settings, now).unwrap(),
+        "day spend over 4.00 of 5.00"
+    );
+    // The next UTC day the daily figure starts again.
+    assert!(run::search_allowed(c, &f.settings, now + DAY).unwrap());
+    // The run cap binds at 80 % as well (spend so far: 4.01 + 76.50).
+    llm_spend(c, 76.5, START + 60);
+    assert!(!run::search_allowed(c, &f.settings, now + 2 * DAY).unwrap());
+    assert!(!run::run_cap_hit(c, &f.settings, now + 2 * DAY).unwrap());
+    llm_spend(c, 20.0, START + 120);
+    assert!(run::run_cap_hit(c, &f.settings, now + 2 * DAY).unwrap());
+}
+
+#[test]
+fn run_cap_hit_counts_the_smallest_label_estimate() {
+    let f = started();
+    let c = &f.conn;
+    let now = START + 3600;
+    assert_eq!(f.settings.run_usd_cap, 100.0);
+    assert_eq!(run::MIN_LABEL_ESTIMATE_USD, 0.05);
+    llm_spend(c, 99.94, START + 60);
+    assert!(
+        !run::run_cap_hit(c, &f.settings, now).unwrap(),
+        "99.94 + 0.05 is under the cap"
+    );
+    llm_spend(c, 0.02, START + 120);
+    assert!(
+        run::run_cap_hit(c, &f.settings, now).unwrap(),
+        "99.96 + 0.05 passes the cap although spend is under it"
+    );
+}
+
+#[test]
+fn cap_no_longer_blocks_next_investigation() {
     let f = started();
     let c = &f.conn;
     let now = START + 3600;
     candidate(c, 1, "EV1", "queued", now - 60);
-    candidate(c, 2, "EV2", "queued", now - 30);
-    llm_spend(c, 3.0, now - 100);
+    llm_spend(c, 5.0, now - 100);
+    // The feed still reports the cap; the investigator takes the candidate anyway (each policy's own
+    // refused call becomes `cap_skipped:<scope>`).
     assert!(run::cap_hit(c, &f.settings, now).unwrap());
-    assert_eq!(run::next_investigation(c, &f.settings, now).unwrap(), None);
-    assert_eq!(run::expire_queued_cap_skipped(c, &f.log, now).unwrap(), 2);
-    let n: i64 = c
-        .query_row(
-            "SELECT COUNT(*) FROM candidates WHERE status = 'cap_skipped' AND reason = 'cap_hit'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(n, 2);
-    let events: i64 = c
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE kind = 'candidate_state'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(events, 2);
-    // The next UTC day the daily cap no longer applies.
-    assert!(!run::cap_hit(c, &f.settings, now + DAY).unwrap());
+    assert_eq!(
+        run::next_investigation(c, &f.settings, now).unwrap(),
+        Some(1)
+    );
+    llm_spend(c, 100.0, now - 90);
+    assert_eq!(
+        run::next_investigation(c, &f.settings, now).unwrap(),
+        Some(1)
+    );
+}
+
+#[test]
+fn finished_waits_for_label_passes() {
+    let f = started();
+    let c = &f.conn;
+    let after = START + 30 * DAY + 10;
+    candidate(c, 1, "EV1", "decided", START + 100);
+    c.execute(
+        "INSERT INTO labels (candidate_id, pass, due_ts) VALUES (1, 1, ?1)",
+        [START + 3600],
+    )
+    .unwrap();
+    assert_eq!(run::phase(c, after).unwrap(), Phase::SettlementOnly);
+    for open in ["error", "cap_deferred"] {
+        c.execute("UPDATE labels SET status = ?1", [open]).unwrap();
+        assert_eq!(
+            run::phase(c, after).unwrap(),
+            Phase::SettlementOnly,
+            "{open}"
+        );
+    }
+    for closed in ["ok", "failed", "expired"] {
+        c.execute("UPDATE labels SET status = ?1", [closed])
+            .unwrap();
+        assert_eq!(run::phase(c, after).unwrap(), Phase::Finished, "{closed}");
+    }
+}
+
+#[tokio::test]
+async fn labeller_step_skips_when_paused() {
+    let f = started();
+    let c = &f.conn;
+    let h = http(f.dir.path());
+    let news = NewsEndpoints::default();
+    let deps = Deps {
+        http: &h,
+        conn: c,
+        log: &f.log,
+        settings: &f.settings,
+        news: &news,
+        kalshi_base: "http://127.0.0.1:9",
+        anthropic_base: "http://127.0.0.1:9",
+        search_allowed: true,
+    };
+    let now = START + 3600;
+    // Active and not paused: the pass runs (nothing is due, so nothing happens and nothing is called).
+    let pass = run::labeller_step(&deps, &|| now).await.unwrap();
+    assert_eq!(pass, Some(informed_pit::labels::LabelPass::default()));
+    run::set_paused(c, &f.log, f.dir.path(), true, now).unwrap();
+    assert_eq!(run::labeller_step(&deps, &|| now).await.unwrap(), None);
+    run::set_paused(c, &f.log, f.dir.path(), false, now).unwrap();
+    // Before the run starts and once it is finished there is nothing to label.
+    assert_eq!(
+        run::labeller_step(&deps, &|| START - 60).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        run::labeller_step(&deps, &|| START + 31 * DAY)
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -620,29 +994,93 @@ fn status_write_is_atomic_file() {
 fn report_has_every_section() {
     let f = started();
     let c = &f.conn;
-    candidate(c, 7, "EV7", "bought", START + 100);
-    review(c, 7, "unexplained", START + 200);
-    let t = trade(c, 7, "EV7", 25, START + 300);
+    candidate(c, 7, "EV7", "decided", START + 100);
+    c.execute(
+        "INSERT INTO sonnet_reviews (candidate_id, ts, decision, branch, kind, side, ticker, probability,
+                                     explained_by_public_info, searches_used, sources_json, reasoning)
+         VALUES (7, ?1, 'buy', NULL, 'search', 'yes', 'EV7-M', 0.71, 0, 2,
+                 '[{\"url\":\"https://x.test/a\",\"title\":\"A\"}]', 'no public news found')",
+        [START + 200],
+    )
+    .unwrap();
+    let rid = c.last_insert_rowid();
+    // Decisions inserted out of order: the report lists P0..P3.
+    for p in ["P3", "P1", "P0", "P2"] {
+        pdec(c, 7, p, START + 250, (p == "P1").then_some(1), "no_buy");
+    }
+    c.execute(
+        "UPDATE policy_decisions SET review_id = ?1 WHERE candidate_id = 7 AND policy = 'P3'",
+        [rid],
+    )
+    .unwrap();
+    let t = trade_for(c, "P3", 7, "EV7", 25, START + 300);
     settle(c, t, 1000, START + DAY);
+    for (n, status, explained) in [(1, "ok", 0), (2, "ok", 1), (3, "pending", -1)] {
+        c.execute(
+            "INSERT INTO labels (candidate_id, pass, due_ts, status, explained, timing)
+             VALUES (7, ?1, ?2, ?3, CASE WHEN ?4 < 0 THEN NULL ELSE ?4 END, CASE WHEN ?4 = 1 THEN 'after' END)",
+            params![n, START + n * 3600, status, explained],
+        )
+        .unwrap();
+    }
+    c.execute(
+        "INSERT INTO llm_calls (ts, role, model_requested, status, candidate_id, search_count, resume_index)
+         VALUES (?1, 'search_review', 'claude-sonnet-5-5', 'pause_turn', 7, 1, 0)",
+        [START + 210],
+    )
+    .unwrap();
+
     let trail = report::build(c, 7).unwrap();
     assert_eq!(trail["candidate"]["event_ticker"], "EV7");
-    assert_eq!(trail["sonnet_reviews"].as_array().unwrap().len(), 1);
     assert_eq!(trail["settlements"][0]["pnl_c"], 1000);
+    assert!(trail.get("sonnet_reviews").is_none());
+
+    let pd = trail["policy_decisions"].as_array().unwrap();
+    let order: Vec<_> = pd.iter().map(|r| r["policy"].as_str().unwrap()).collect();
+    assert_eq!(order, ["P0", "P1", "P2", "P3"]);
+    assert_eq!(pd[1]["prefilter_ok"], 1);
+    assert_eq!(pd[3]["review_id"], rid);
+    assert!(pd[0].as_object().unwrap().contains_key("detail_json"));
+
+    let reviews = trail["reviews"].as_array().unwrap();
+    assert_eq!(reviews.len(), 1);
+    let r = &reviews[0];
+    assert_eq!(r["kind"], "search");
+    assert_eq!(r["decision"], "buy");
+    assert_eq!(r["side"], "yes");
+    assert_eq!(r["ticker"], "EV7-M");
+    assert_eq!(r["probability"], 0.71);
+    assert_eq!(r["explained_by_public_info"], 0);
+    assert_eq!(r["searches_used"], 2);
+    assert_eq!(r["reasoning"], "no public news found");
+    assert_eq!(r["sources"][0]["url"], "https://x.test/a");
+
+    assert_eq!(trail["labels"]["passes"].as_array().unwrap().len(), 3);
+    assert_eq!(trail["labels"]["derived_label"], "explained_later");
+    let calls = trail["llm_calls"].as_array().unwrap();
+    assert_eq!(calls[0]["search_count"], 1);
+    assert_eq!(calls[0]["resume_index"], 0);
+
     let text = report::text(&trail);
     for section in [
         "candidate",
         "members",
-        "phrases",
         "searches",
-        "articles",
-        "haiku_verdicts",
-        "quote_checks",
-        "sonnet_reviews",
+        "reviews",
+        "policy_decisions",
+        "labels",
+        "llm_calls",
         "paper_trades",
         "settlements",
         "events",
+        "errors",
     ] {
         assert!(text.contains(&format!("== {section}")), "{section}");
+    }
+    assert!(text.contains("derived_label=explained_later"), "{text}");
+    assert!(text.contains("https://x.test/a"), "{text}");
+    for gone in ["phrases", "articles", "haiku", "sonnet_reviews"] {
+        assert!(!text.contains(&format!("== {gone}")), "{gone}");
     }
     assert!(report::build(c, 999).is_err());
 }
@@ -660,7 +1098,7 @@ fn kv_i64(conn: &Connection, key: &str) -> Option<i64> {
 async fn failed_settlement_pass_turns_the_light_warn_then_down() {
     let f = started();
     let c = &f.conn;
-    candidate(c, 1, "EV1", "bought", START + 100);
+    candidate(c, 1, "EV1", "decided", START + 100);
     // Closed by START + DAY + 200 (trade close_ts = opened + 1 day).
     trade(c, 1, "EV1", 25, START + 200);
     let now = START + DAY + 600;
@@ -703,13 +1141,13 @@ async fn failed_settlement_pass_turns_the_light_warn_then_down() {
 fn paper_buys_bounded_by_run_window() {
     let f = started();
     let c = &f.conn;
-    candidate(c, 1, "EV1", "bought", START + 100);
-    trade(c, 1, "EV1", 25, START + 200);
-    candidate(c, 2, "EV2", "bought", START + 30 * DAY - 60);
+    candidate(c, 1, "EV1", "decided", START + 100);
+    trade_for(c, "P3", 1, "EV1", 25, START + 200);
+    candidate(c, 2, "EV2", "decided", START + 30 * DAY - 60);
     // Opened after the window closed: not a run buy.
-    trade(c, 2, "EV2", 25, START + 30 * DAY + 5);
+    trade_for(c, "P3", 2, "EV2", 25, START + 30 * DAY + 5);
     let s = status::build(c, &f.settings, START + 31 * DAY).unwrap();
-    assert_eq!(s["funnel"]["paper_buys"], 1);
+    assert_eq!(s["funnel"]["p3_buys"], 1);
 }
 
 #[test]
@@ -721,11 +1159,43 @@ fn finished_waits_for_investigations() {
         run::phase(c, START + 30 * DAY + 10).unwrap(),
         Phase::SettlementOnly
     );
-    c.execute("UPDATE candidates SET status = 'no_buy' WHERE id = 1", [])
+    c.execute("UPDATE candidates SET status = 'decided' WHERE id = 1", [])
         .unwrap();
     assert_eq!(
         run::phase(c, START + 30 * DAY + 10).unwrap(),
         Phase::Finished
+    );
+}
+
+#[test]
+fn verdict_is_per_policy() {
+    let f = started();
+    let c = &f.conn;
+    candidate(c, 1, "EV", "decided", START + 100);
+    // 30 settled trades per policy on distinct events: P0 loses, P1 wins.
+    for i in 0..30 {
+        let t0 = trade_for(c, "P0", 1, &format!("A{i}"), 10, START + 200);
+        settle(c, t0, -100, START + 300 + i);
+        let t1 = trade_for(c, "P1", 1, &format!("B{i}"), 10, START + 200);
+        settle(c, t1, 100, START + 300 + i);
+    }
+    let now = START + 40 * DAY;
+    let p0 = run::load_verdict(c, Policy::P0, now).unwrap();
+    let p1 = run::load_verdict(c, Policy::P1, now).unwrap();
+    assert_eq!((p0.n, p0.label.as_str()), (30, "SHUT OFF"));
+    assert_eq!((p1.n, p1.label.as_str()), (30, "KEEP"));
+    assert!(p0.pnl_c < 0 && p1.pnl_c > 0);
+    let p2 = run::load_verdict(c, Policy::P2, now).unwrap();
+    assert_eq!((p2.n, p2.label.as_str()), (0, "NOT ENOUGH TRADES"));
+    let all = run::load_verdicts(c, now).unwrap();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[&Policy::P1], p1);
+    assert_eq!(run::settled_trades(c, None, i64::MAX).unwrap().len(), 60);
+    assert_eq!(
+        run::settled_trades(c, Some(Policy::P0), i64::MAX)
+            .unwrap()
+            .len(),
+        30
     );
 }
 
@@ -765,10 +1235,10 @@ fn voids_excluded_from_verdict_and_win_rate() {
     // Status: the void is counted apart and is not a loss in the win rate.
     let f = started();
     let c = &f.conn;
-    candidate(c, 1, "EV1", "bought", START + 100);
-    candidate(c, 2, "EV2", "bought", START + 100);
-    let t1 = trade(c, 1, "EV1", 25, START + 200);
-    let t2 = trade(c, 2, "EV2", 25, START + 200);
+    candidate(c, 1, "EV1", "decided", START + 100);
+    candidate(c, 2, "EV2", "decided", START + 100);
+    let t1 = trade_for(c, "P3", 1, "EV1", 25, START + 200);
+    let t2 = trade_for(c, "P3", 2, "EV2", 25, START + 200);
     settle(c, t1, 400, START + 3600);
     settle_as(c, t2, "void", 0, START + 3600);
     let s = status::build(c, &f.settings, START + 7200).unwrap();
@@ -778,50 +1248,29 @@ fn voids_excluded_from_verdict_and_win_rate() {
     assert_eq!(s["series"]["days"][0]["win_rate_cum"], 1.0);
 }
 
-#[test]
-fn reset_cap_lets_investigations_resume() {
-    let f = started();
-    let c = &f.conn;
-    let now = START + 3600;
-    candidate(c, 1, "EV1", "queued", now - 60);
-    // The governor refused a call today (mark set), spend itself is under the cap.
-    run::kv_set(c, "cap_hit_day", &(now / DAY).to_string()).unwrap();
-    assert_eq!(status::build(c, &f.settings, now).unwrap()["cap_hit"], true);
-    assert_eq!(run::next_investigation(c, &f.settings, now).unwrap(), None);
-    run::reset_cap(c, &f.log, now).unwrap();
-    assert_eq!(
-        status::build(c, &f.settings, now).unwrap()["cap_hit"],
-        false
-    );
-    assert_eq!(
-        run::next_investigation(c, &f.settings, now).unwrap(),
-        Some(1)
-    );
-    let ev: i64 = c
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE kind = 'cap_reset'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(ev, 1);
-}
-
 #[tokio::test]
 async fn expire_old_runs_after_the_run_window() {
     let f = started();
     let c = &f.conn;
     let after = START + 30 * DAY + 3600;
     // An open trade keeps the run in settlement-only; its market closes later, so no settlement request.
-    candidate(c, 1, "EV1", "bought", START + 100);
+    candidate(c, 1, "EV1", "decided", START + 100);
     trade(c, 1, "EV1", 25, after);
     candidate(c, 2, "EV2", "queued", START + 30 * DAY - 120);
     assert_eq!(run::phase(c, after).unwrap(), Phase::SettlementOnly);
     let h = http(f.dir.path());
     let mut last_settle = i64::MAX / 2; // no settlement pass in this step
-    run::minute_step(&h, c, &f.log, &f.settings, after, &mut last_settle, &|| {
-        after
-    })
+    let rules = rules();
+    run::minute_step(
+        &h,
+        c,
+        &f.log,
+        &f.settings,
+        after,
+        &mut last_settle,
+        &|| after,
+        &rules,
+    )
     .await
     .unwrap();
     let status: String = c
@@ -846,6 +1295,7 @@ async fn db_error_in_a_loop_step_is_returned_and_recorded() {
         news: &news,
         kalshi_base: "http://127.0.0.1:9",
         anthropic_base: "http://127.0.0.1:9",
+        search_allowed: true,
     };
     // Simulated database failure: the kv table (run window) is gone.
     c.execute_batch("ALTER TABLE kv RENAME TO kv_gone").unwrap();
@@ -861,6 +1311,7 @@ async fn db_error_in_a_loop_step_is_returned_and_recorded() {
         START + 60,
         &mut last_settle,
         &|| START + 60,
+        &rules(),
     )
     .await
     .unwrap_err();

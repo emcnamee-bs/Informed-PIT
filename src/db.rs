@@ -4,28 +4,161 @@
 //! can be sub-cent). The schema version lives in `PRAGMA user_version`: `MIGRATIONS[i]` brings the database
 //! from version `i` to `i + 1`. Later tasks append a new entry; never edit an applied one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::Context;
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 /// Allowed values of `candidates.status`.
-pub const CANDIDATE_STATUSES: [&str; 9] = [
-    "queued",
-    "investigating",
-    "explained",
-    "unexplained",
-    "bought",
-    "no_buy",
-    "stale",
-    "failed",
-    "cap_skipped",
-];
+pub const CANDIDATE_STATUSES: [&str; 5] = ["queued", "investigating", "decided", "stale", "failed"];
 
 const MIGRATIONS: &[&str] = &[
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
-    SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13,
+    SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16,
 ];
+
+/// The schema version that starts generation 2 (four policies, labels); older databases are run-1 databases.
+const GENERATION_2_VERSION: usize = 14;
+
+/// v16: `labels.timing_model` keeps the model's own timing word; `labels.timing` is computed from
+/// `published_ts` against the move window when the publication time parses.
+const SCHEMA_V16: &str = "
+ALTER TABLE labels ADD COLUMN timing_model TEXT;
+";
+
+/// v15: at most one decision per candidate and policy, enforced (a retried investigation resumes after the
+/// policies that already decided and must never write a second row).
+const SCHEMA_V15: &str = "
+CREATE UNIQUE INDEX policy_decisions_candidate_policy ON policy_decisions(candidate_id, policy);
+";
+
+/// v14: schema generation 2 (four paper policies P0..P3 decided per candidate, plus labelling passes). Only ever
+/// applied to an empty database ([`migrate`] refuses a run-1 database that holds candidates), so `candidates`,
+/// `candidate_markets`, `paper_trades` and `settlements` are dropped and recreated: `candidates` gets the five
+/// statuses (`decided` replaces every run-1 outcome; the per-policy outcome lives in `policy_decisions`) and the
+/// `series_tag`/`features_json` columns; `paper_trades` gets a `policy` and loses the one-open-trade-per-event
+/// index (each policy may hold its own trade on an event). New: `policy_decisions` (one row per candidate and
+/// policy) and `labels` (the post-hoc explanation passes). `sonnet_reviews` records the review `kind`, its
+/// `probability`, `sources_json` and `searches_used`; `llm_calls` counts web searches and resumed turns.
+const SCHEMA_V14: &str = "
+DROP TABLE settlements;
+DROP TABLE paper_trades;
+DROP TABLE candidate_markets;
+DROP TABLE candidates;
+
+CREATE TABLE candidates (
+    id             INTEGER PRIMARY KEY,
+    event_ticker   TEXT NOT NULL,
+    direction      TEXT NOT NULL,
+    move_start_ts  INTEGER NOT NULL,
+    score          REAL NOT NULL,
+    status         TEXT NOT NULL CHECK (status IN ('queued','investigating','decided','stale','failed')),
+    created_ts     INTEGER NOT NULL,
+    updated_ts     INTEGER NOT NULL,
+    best_to_c      REAL,
+    from_c         REAL,
+    reason         TEXT,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    retry_after_ts INTEGER,
+    series_tag     TEXT,
+    features_json  TEXT
+);
+CREATE INDEX candidates_event ON candidates(event_ticker, direction, move_start_ts);
+CREATE INDEX candidates_status ON candidates(status);
+CREATE INDEX candidates_event_created ON candidates(event_ticker, direction, created_ts);
+CREATE INDEX candidates_created ON candidates(created_ts);
+
+CREATE TABLE candidate_markets (
+    candidate_id INTEGER NOT NULL REFERENCES candidates(id),
+    ticker       TEXT NOT NULL,
+    score_json   TEXT,
+    PRIMARY KEY (candidate_id, ticker)
+);
+
+CREATE TABLE paper_trades (
+    id            INTEGER PRIMARY KEY,
+    candidate_id  INTEGER NOT NULL REFERENCES candidates(id),
+    policy        TEXT NOT NULL,
+    event_ticker  TEXT NOT NULL,
+    ticker        TEXT NOT NULL,
+    side          TEXT NOT NULL CHECK (side IN ('yes','no')),
+    contracts     INTEGER NOT NULL,
+    cost_c        INTEGER NOT NULL,
+    fee_c         INTEGER NOT NULL,
+    avg_price_c   REAL NOT NULL,
+    levels_json   TEXT NOT NULL,
+    book_raw_path TEXT,
+    close_ts      INTEGER NOT NULL,
+    opened_ts     INTEGER NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','settled'))
+);
+CREATE INDEX paper_trades_event ON paper_trades(event_ticker);
+CREATE INDEX paper_trades_policy_event ON paper_trades(policy, event_ticker);
+
+CREATE TABLE settlements (
+    id         INTEGER PRIMARY KEY,
+    trade_id   INTEGER NOT NULL UNIQUE REFERENCES paper_trades(id),
+    result     TEXT NOT NULL,
+    payout_c   INTEGER NOT NULL,
+    pnl_c      INTEGER NOT NULL,
+    settled_ts INTEGER NOT NULL
+);
+
+CREATE TABLE policy_decisions (
+    id               INTEGER PRIMARY KEY,
+    candidate_id     INTEGER NOT NULL REFERENCES candidates(id),
+    policy           TEXT NOT NULL CHECK (policy IN ('P0','P1','P2','P3')),
+    ts               INTEGER NOT NULL,
+    prefilter_ok     INTEGER,
+    prefilter_reason TEXT,
+    decision         TEXT NOT NULL CHECK (decision IN ('buy','no_buy')),
+    reason           TEXT,
+    side             TEXT,
+    ticker           TEXT,
+    side_mid_c       REAL,
+    limit_c          INTEGER,
+    size             INTEGER,
+    review_id        INTEGER REFERENCES sonnet_reviews(id),
+    trade_id         INTEGER REFERENCES paper_trades(id),
+    detail_json      TEXT
+);
+CREATE INDEX policy_decisions_candidate ON policy_decisions(candidate_id, policy);
+
+CREATE TABLE labels (
+    id             INTEGER PRIMARY KEY,
+    candidate_id   INTEGER NOT NULL REFERENCES candidates(id),
+    pass           INTEGER NOT NULL,
+    due_ts         INTEGER NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (status IN ('pending','ok','cap_deferred','error','failed','expired')),
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    retry_after_ts INTEGER,
+    done_ts        INTEGER,
+    llm_call_id    INTEGER,
+    explained      INTEGER,
+    explanation    TEXT,
+    source_url     TEXT,
+    source_title   TEXT,
+    published_at   TEXT,
+    published_ts   INTEGER,
+    timing         TEXT,
+    confidence     REAL,
+    error          TEXT,
+    reason         TEXT,
+    UNIQUE(candidate_id, pass)
+);
+
+ALTER TABLE sonnet_reviews ADD COLUMN kind TEXT CHECK (kind IN ('bars_v1','bars_v2','search'));
+ALTER TABLE sonnet_reviews ADD COLUMN probability REAL;
+ALTER TABLE sonnet_reviews ADD COLUMN sources_json TEXT;
+ALTER TABLE sonnet_reviews ADD COLUMN searches_used INTEGER;
+ALTER TABLE llm_calls ADD COLUMN search_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE llm_calls ADD COLUMN resume_index INTEGER NOT NULL DEFAULT 0;
+
+INSERT INTO kv (key, value) VALUES ('schema_generation', '2');
+";
 
 /// v13: `scores_ts` serves time-range reads of `scores` across all tickers; `articles.via` records which search
 /// found the article (`rss` or `newsapi`) so the NewsAPI.ai fallback's contribution can be measured (spec 8.3).
@@ -421,11 +554,95 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     // IMMEDIATE so two processes opening at once serialize on the version check.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let current: usize = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
+    if current < GENERATION_2_VERSION && has_run_1_candidates(&tx)? {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(format!(
+                "refusing to migrate a run-1 database (schema v{current}) to schema generation 2: it holds \
+                 candidates; archive it and start a fresh data dir"
+            )),
+        ));
+    }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
     }
     tx.commit()
+}
+
+/// True when the database predates generation 2 and already has candidate rows (run-1 data the v14 migration
+/// would destroy).
+fn has_run_1_candidates(tx: &Transaction<'_>) -> rusqlite::Result<bool> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'candidates')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(false);
+    }
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM candidates)", [], |r| r.get(0))
+}
+
+/// Backups kept by [`backup`] (the newest, by file name).
+pub const BACKUPS_KEPT: usize = 7;
+
+/// A busy or locked source is retried after this pause, at most [`BACKUP_MAX_WAITS`] times (10 s in all).
+const BACKUP_WAIT: Duration = Duration::from_millis(5);
+const BACKUP_MAX_WAITS: u32 = 2_000;
+
+/// Copy the live database into `<dir>/backups/pit-YYYY-MM-DD.db` (UTC date of `now`; the day's file is
+/// replaced) with SQLite's online backup, then delete all but the [`BACKUPS_KEPT`] newest `pit-*.db` files
+/// there. The copy is written under a temporary name and renamed, so a failed backup never damages the
+/// day's earlier file. Returns the new file's path.
+pub fn backup(conn: &Connection, dir: &Path, now: i64) -> anyhow::Result<PathBuf> {
+    let backups = dir.join("backups");
+    std::fs::create_dir_all(&backups).with_context(|| format!("create {}", backups.display()))?;
+    let date = chrono::DateTime::from_timestamp(now, 0)
+        .context("backup time out of range")?
+        .format("%Y-%m-%d");
+    let target = backups.join(format!("pit-{date}.db"));
+    let tmp = backups.join(format!("pit-{date}.db.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let mut dest = Connection::open(&tmp).with_context(|| format!("open {}", tmp.display()))?;
+        let copy = Backup::new(conn, &mut dest)?;
+        // All pages in one step (`-1`): one read transaction, so a concurrent write cannot restart the copy.
+        // rusqlite's `run_to_completion` refuses a non-positive page count, so the step is driven here; a busy or
+        // locked source is retried after a short pause.
+        let mut waits = 0;
+        loop {
+            match copy.step(-1)? {
+                StepResult::Done => break,
+                StepResult::More => {}
+                StepResult::Busy | StepResult::Locked => {
+                    waits += 1;
+                    anyhow::ensure!(waits <= BACKUP_MAX_WAITS, "backup: source stayed busy");
+                    std::thread::sleep(BACKUP_WAIT);
+                }
+                // `StepResult` is non-exhaustive.
+                _ => {}
+            }
+        }
+        drop(copy);
+        // The copy inherits WAL mode; make it one self-contained file (no -wal/-shm beside it).
+        dest.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+    }
+    std::fs::rename(&tmp, &target)
+        .with_context(|| format!("rename {} to {}", tmp.display(), target.display()))?;
+
+    let mut names: Vec<String> = std::fs::read_dir(&backups)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("pit-") && n.ends_with(".db"))
+        .collect();
+    names.sort();
+    let excess = names.len().saturating_sub(BACKUPS_KEPT);
+    for name in &names[..excess] {
+        std::fs::remove_file(backups.join(name))
+            .with_context(|| format!("remove old backup {name}"))?;
+    }
+    Ok(target)
 }
 
 /// Run `f` inside one write transaction. Commits on `Ok`; on `Err` (or panic) the transaction is rolled back.

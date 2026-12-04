@@ -2,6 +2,8 @@
 //! book, held to settlement. PAPER ONLY: this module only ever reads public market data. All money is
 //! integer cents.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -10,11 +12,8 @@ use crate::db;
 use crate::eventlog::EventLog;
 use crate::http::Http;
 use crate::kalshi::{taker_fee_cents, Client, OrderBook, Side};
+use crate::policy::Policy;
 
-/// Contracts a paper trade tries to buy.
-pub const TARGET_CONTRACTS: i64 = 25;
-/// Highest price (cents) a level may have to be filled.
-pub const MAX_PRICE_C: u32 = 92;
 /// No buy when the market closes in less than this many seconds.
 pub const MIN_SECS_TO_CLOSE: i64 = 10 * 60;
 
@@ -76,18 +75,14 @@ pub fn walk_book(book: &OrderBook, side: Side, target: i64, max_price_c: u32) ->
     }
 }
 
-fn refuse(
-    log: &EventLog,
-    candidate_id: i64,
-    ticker: &str,
-    side: Side,
-    reason: &str,
-    detail: Value,
-) {
+fn refuse(log: &EventLog, req: &OpenRequest, reason: &str, detail: Value) {
     log.log(
         "paper_refused",
-        Some(candidate_id),
-        json!({"reason": reason, "ticker": ticker, "side": side_str(side), "detail": detail}),
+        Some(req.candidate_id),
+        json!({
+            "reason": reason, "policy": req.policy.as_str(), "ticker": req.ticker,
+            "side": side_str(req.side), "detail": detail,
+        }),
     );
 }
 
@@ -95,48 +90,51 @@ fn book_json(book: &OrderBook) -> Value {
     json!({"yes": book.yes, "no": book.no})
 }
 
-/// Open a paper trade for `candidate_id` on `ticker`/`side` against the production API.
+/// One paper buy to attempt: which policy it belongs to, what to buy, and the sizing and limits to apply.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenRequest<'a> {
+    pub policy: Policy,
+    pub candidate_id: i64,
+    pub ticker: &'a str,
+    pub side: Side,
+    /// Contracts to try to buy.
+    pub target: i64,
+    /// Highest price (cents) a level may have to be filled.
+    pub max_price_c: u32,
+    /// Refuse once this policy already holds this many open trades in the event.
+    pub max_open_per_event: i64,
+    /// Refuse (`size_too_small`) when the walk fills fewer contracts than this: [`crate::policy::MIN_CONTRACTS`]
+    /// for the limit fill (spec section 7: fewer than 5 contracts is no trade), 1 for P0's run-1 walk.
+    pub min_contracts: i64,
+    pub now: i64,
+}
+
+/// Open a paper trade for `req` against the production API.
 pub async fn open(
     http: &Http,
     conn: &Connection,
     log: &EventLog,
-    candidate_id: i64,
-    ticker: &str,
-    side: Side,
-    now: i64,
+    req: &OpenRequest<'_>,
 ) -> Result<Option<i64>> {
-    open_with(
-        &Client::new(http),
-        conn,
-        log,
-        candidate_id,
-        ticker,
-        side,
-        now,
-    )
-    .await
+    open_with(&Client::new(http), conn, log, req).await
 }
 
 /// [`open`] against an explicit client (tests point it at a mock server).
 ///
 /// Returns the new trade id, or `Ok(None)` when the buy is skipped; every skip is logged as a
-/// `paper_refused` event with its reason: `market_unavailable`, `event_has_open_trade`, `closes_too_soon`,
-/// `book_unavailable` or `no_liquidity` (nothing offered at or below the price limit).
+/// `paper_refused` event with its reason: `market_unavailable`, `event_exposure`, `closes_too_soon`,
+/// `book_unavailable`, `no_liquidity` (nothing offered at or below the price limit) or `size_too_small` (the
+/// walk filled fewer than [`OpenRequest::min_contracts`]).
 pub async fn open_with(
     client: &Client<'_>,
     conn: &Connection,
     log: &EventLog,
-    candidate_id: i64,
-    ticker: &str,
-    side: Side,
-    now: i64,
+    req: &OpenRequest<'_>,
 ) -> Result<Option<i64>> {
-    Ok(
-        match open_outcome(client, conn, log, candidate_id, ticker, side, now).await? {
-            OpenOutcome::Opened(id) => Some(id),
-            OpenOutcome::Refused(_) => None,
-        },
-    )
+    Ok(match open_outcome(client, conn, log, req).await? {
+        OpenOutcome::Opened(id) => Some(id),
+        OpenOutcome::Refused(_) => None,
+    })
 }
 
 /// What [`open_outcome`] did: opened a trade, or refused with one of the reasons listed on [`open_with`].
@@ -151,47 +149,34 @@ pub async fn open_outcome(
     client: &Client<'_>,
     conn: &Connection,
     log: &EventLog,
-    candidate_id: i64,
-    ticker: &str,
-    side: Side,
-    now: i64,
+    req: &OpenRequest<'_>,
 ) -> Result<OpenOutcome> {
+    let (ticker, side, now) = (req.ticker, req.side, req.now);
     let market = match client.get_market(ticker).await {
         Ok(m) => m,
         Err(e) => {
-            refuse(
-                log,
-                candidate_id,
-                ticker,
-                side,
-                "market_unavailable",
-                json!(format!("{e:#}")),
-            );
+            refuse(log, req, "market_unavailable", json!(format!("{e:#}")));
             return Ok(OpenOutcome::Refused("market_unavailable"));
         }
     };
     let open_in_event: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM paper_trades WHERE event_ticker = ?1 AND status = 'open'",
-        [&market.event_ticker],
+        "SELECT COUNT(*) FROM paper_trades WHERE policy = ?1 AND event_ticker = ?2 AND status = 'open'",
+        params![req.policy.as_str(), market.event_ticker],
         |r| r.get(0),
     )?;
-    if open_in_event > 0 {
+    if open_in_event >= req.max_open_per_event {
         refuse(
             log,
-            candidate_id,
-            ticker,
-            side,
-            "event_has_open_trade",
-            json!({"event_ticker": market.event_ticker}),
+            req,
+            "event_exposure",
+            json!({"event_ticker": market.event_ticker, "open": open_in_event, "max": req.max_open_per_event}),
         );
-        return Ok(OpenOutcome::Refused("event_has_open_trade"));
+        return Ok(OpenOutcome::Refused("event_exposure"));
     }
     if market.close_ts - now < MIN_SECS_TO_CLOSE {
         refuse(
             log,
-            candidate_id,
-            ticker,
-            side,
+            req,
             "closes_too_soon",
             json!({"close_ts": market.close_ts, "now": now}),
         );
@@ -200,28 +185,29 @@ pub async fn open_outcome(
     let book = match client.get_orderbook(ticker).await {
         Ok(b) => b,
         Err(e) => {
-            refuse(
-                log,
-                candidate_id,
-                ticker,
-                side,
-                "book_unavailable",
-                json!(format!("{e:#}")),
-            );
+            refuse(log, req, "book_unavailable", json!(format!("{e:#}")));
             return Ok(OpenOutcome::Refused("book_unavailable"));
         }
     };
-    let fill = walk_book(&book, side, TARGET_CONTRACTS, MAX_PRICE_C);
+    let fill = walk_book(&book, side, req.target, req.max_price_c);
     if fill.contracts == 0 {
         refuse(
             log,
-            candidate_id,
-            ticker,
-            side,
+            req,
             "no_liquidity",
-            json!({"max_price_c": MAX_PRICE_C}),
+            json!({"max_price_c": req.max_price_c}),
         );
         return Ok(OpenOutcome::Refused("no_liquidity"));
+    }
+    if fill.contracts < req.min_contracts {
+        refuse(
+            log,
+            req,
+            "size_too_small",
+            json!({"filled": fill.contracts, "min_contracts": req.min_contracts,
+                   "max_price_c": req.max_price_c}),
+        );
+        return Ok(OpenOutcome::Refused("size_too_small"));
     }
     let fee_c = taker_fee_cents(fill.contracts, fill.avg_price_c.round() as u32);
     let book_path = log.store_raw(
@@ -232,11 +218,12 @@ pub async fn open_outcome(
     let id = conn
         .execute(
             "INSERT INTO paper_trades
-                 (candidate_id, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
+                 (candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
                   levels_json, book_raw_path, close_ts, opened_ts, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open')",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'open')",
             params![
-                candidate_id,
+                req.candidate_id,
+                req.policy.as_str(),
                 market.event_ticker,
                 ticker,
                 side_str(side),
@@ -254,11 +241,11 @@ pub async fn open_outcome(
         .context("insert paper trade")?;
     log.log(
         "paper_opened",
-        Some(candidate_id),
+        Some(req.candidate_id),
         json!({
-            "trade_id": id, "ticker": ticker, "side": side_str(side), "contracts": fill.contracts,
-            "cost_c": fill.cost_c, "fee_c": fee_c, "avg_price_c": fill.avg_price_c,
-            "levels": fill.levels, "book": book_path,
+            "trade_id": id, "policy": req.policy.as_str(), "ticker": ticker, "side": side_str(side),
+            "contracts": fill.contracts, "cost_c": fill.cost_c, "fee_c": fee_c,
+            "avg_price_c": fill.avg_price_c, "levels": fill.levels, "book": book_path,
         }),
     );
     Ok(OpenOutcome::Opened(id))
@@ -297,6 +284,7 @@ pub async fn settle_due(http: &Http, conn: &Connection, log: &EventLog, now: i64
 struct OpenTrade {
     id: i64,
     candidate_id: i64,
+    policy: String,
     ticker: String,
     side: String,
     contracts: i64,
@@ -306,18 +294,19 @@ struct OpenTrade {
 
 fn due_trades(conn: &Connection, now: i64) -> rusqlite::Result<Vec<OpenTrade>> {
     let mut stmt = conn.prepare(
-        "SELECT id, candidate_id, ticker, side, contracts, cost_c, fee_c FROM paper_trades
-         WHERE status = 'open' AND close_ts < ?1 ORDER BY id",
+        "SELECT id, candidate_id, policy, ticker, side, contracts, cost_c, fee_c FROM paper_trades
+         WHERE status = 'open' AND close_ts < ?1 ORDER BY ticker, id",
     )?;
     let rows = stmt.query_map([now], |r| {
         Ok(OpenTrade {
             id: r.get(0)?,
             candidate_id: r.get(1)?,
-            ticker: r.get(2)?,
-            side: r.get(3)?,
-            contracts: r.get(4)?,
-            cost_c: r.get(5)?,
-            fee_c: r.get(6)?,
+            policy: r.get(2)?,
+            ticker: r.get(3)?,
+            side: r.get(4)?,
+            contracts: r.get(5)?,
+            cost_c: r.get(6)?,
+            fee_c: r.get(7)?,
         })
     })?;
     rows.collect()
@@ -346,77 +335,98 @@ pub async fn settle_due_with(
             return pass;
         }
     };
+    // Several trades (one per policy, or more) can sit on the same market: read it once.
+    let mut by_ticker: BTreeMap<String, Vec<OpenTrade>> = BTreeMap::new();
     for t in trades {
-        let market = match client.get_market(&t.ticker).await {
+        by_ticker.entry(t.ticker.clone()).or_default().push(t);
+    }
+    for (ticker, group) in by_ticker {
+        let market = match client.get_market(&ticker).await {
             Ok(m) => m,
             Err(e) => {
-                settle_error(
-                    conn,
-                    log,
-                    Some(t.candidate_id),
-                    json!({"trade_id": t.id, "ticker": t.ticker, "error": format!("{e:#}")}),
-                    now,
-                );
-                pass.failures += 1;
+                for t in &group {
+                    settle_error(
+                        conn,
+                        log,
+                        Some(t.candidate_id),
+                        json!({"trade_id": t.id, "ticker": ticker, "error": format!("{e:#}")}),
+                        now,
+                    );
+                    pass.failures += 1;
+                }
                 continue;
             }
         };
         let Some(result) = market.result else {
             continue;
         };
-        let (payout_c, pnl_c) = match result.as_str() {
-            "yes" | "no" => {
-                let payout = if result == t.side {
-                    t.contracts * 100
-                } else {
-                    0
-                };
-                (payout, payout - t.cost_c - t.fee_c)
-            }
-            _ => {
-                log.log(
-                    "paper_void",
-                    Some(t.candidate_id),
-                    json!({"trade_id": t.id, "ticker": t.ticker, "result": result, "refunded_c": t.cost_c}),
-                );
-                (t.cost_c, 0)
-            }
-        };
-        let written = db::with_tx(conn, |tx| {
-            tx.execute(
-                "INSERT INTO settlements (trade_id, result, payout_c, pnl_c, settled_ts)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![t.id, result, payout_c, pnl_c, now],
-            )?;
-            tx.execute(
-                "UPDATE paper_trades SET status = 'settled' WHERE id = ?1",
-                [t.id],
-            )?;
-            Ok(())
-        });
-        match written {
-            Ok(()) => {
-                pass.settled += 1;
-                log.log(
-                    "paper_settled",
-                    Some(t.candidate_id),
-                    json!({
-                        "trade_id": t.id, "ticker": t.ticker, "side": t.side, "result": result,
-                        "payout_c": payout_c, "pnl_c": pnl_c,
-                    }),
-                );
-            }
-            Err(e) => {
-                settle_error(
-                    conn,
-                    log,
-                    Some(t.candidate_id),
-                    json!({"trade_id": t.id, "error": format!("{e:#}")}),
-                    now,
-                );
-                pass.failures += 1;
-            }
+        for t in group {
+            settle_one(conn, log, &t, &result, now, &mut pass);
         }
     }
     pass
+}
+
+/// Settle one open trade against its market's `result`, recording the settlement row and the log line.
+fn settle_one(
+    conn: &Connection,
+    log: &EventLog,
+    t: &OpenTrade,
+    result: &str,
+    now: i64,
+    pass: &mut SettlePass,
+) {
+    let (payout_c, pnl_c) = match result {
+        "yes" | "no" => {
+            let payout = if result == t.side {
+                t.contracts * 100
+            } else {
+                0
+            };
+            (payout, payout - t.cost_c - t.fee_c)
+        }
+        _ => {
+            log.log(
+                "paper_void",
+                Some(t.candidate_id),
+                json!({"trade_id": t.id, "ticker": t.ticker, "result": result, "refunded_c": t.cost_c}),
+            );
+            (t.cost_c, 0)
+        }
+    };
+    let written = db::with_tx(conn, |tx| {
+        tx.execute(
+            "INSERT INTO settlements (trade_id, result, payout_c, pnl_c, settled_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![t.id, result, payout_c, pnl_c, now],
+        )?;
+        tx.execute(
+            "UPDATE paper_trades SET status = 'settled' WHERE id = ?1",
+            [t.id],
+        )?;
+        Ok(())
+    });
+    match written {
+        Ok(()) => {
+            pass.settled += 1;
+            log.log(
+                "paper_settled",
+                Some(t.candidate_id),
+                json!({
+                    "trade_id": t.id, "policy": t.policy, "ticker": t.ticker, "side": t.side, "result": result,
+                    "payout_c": payout_c, "pnl_c": pnl_c,
+                }),
+            );
+        }
+        Err(e) => {
+            settle_error(
+                conn,
+                log,
+                Some(t.candidate_id),
+                json!({"trade_id": t.id, "error": format!("{e:#}")}),
+                now,
+            );
+            pass.failures += 1;
+        }
+    }
 }

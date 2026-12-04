@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use informed_pit::eventlog::EventLog;
-use informed_pit::hostguard::HostGuard;
 use informed_pit::http::{CallCtx, Http, HttpError, Service};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -19,10 +18,7 @@ fn ctx(attempts: u32) -> CallCtx {
 fn fast_http(dir: &std::path::Path) -> Http {
     let mut spacing = HashMap::new();
     spacing.insert(Service::Rss, Duration::from_millis(100));
-    // Mock servers are on 127.0.0.1, which the production article guard refuses.
-    Http::with_spacing(EventLog::new(dir), spacing)
-        .with_backoff_base(Duration::from_millis(1))
-        .with_article_guard(HostGuard::allowing_loopback())
+    Http::with_spacing(EventLog::new(dir), spacing).with_backoff_base(Duration::from_millis(1))
 }
 
 /// All `http` events logged so far, as parsed JSON.
@@ -136,7 +132,7 @@ async fn gives_up_after_max_attempts() {
 
     let err = http
         .send(
-            Service::Wayback,
+            Service::Kalshi,
             reqwest::Client::new().get(server.uri()),
             ctx(3),
         )
@@ -162,7 +158,7 @@ async fn non_retryable_status_is_returned_not_retried() {
 
     let r = http
         .send(
-            Service::Article,
+            Service::Rss,
             reqwest::Client::new().get(server.uri()),
             ctx(3),
         )
@@ -209,7 +205,7 @@ async fn redacts_api_key_in_log() {
     let req = reqwest::Client::new()
         .get(format!("{}/q?apiKey={secret}&q=bitcoin", server.uri()))
         .header("x-api-key", secret);
-    let r = http.send(Service::NewsApi, req, ctx(1)).await.unwrap();
+    let r = http.send(Service::Kalshi, req, ctx(1)).await.unwrap();
     assert_eq!(r.status, 200);
     assert!(!r.final_url.contains(secret));
 

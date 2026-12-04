@@ -1,8 +1,7 @@
 //! Bing News RSS search: one request per query, parsed into [`Hit`]s.
 //!
-//! A search fails (so the caller may fall back to NewsAPI.ai) when the request fails after retries, the
-//! status is not 200, the response is HTML (a consent or block page), or the body is not RSS XML with a
-//! `<channel>`. A valid channel with no items is a successful, empty search.
+//! A search fails when the request fails after retries, the status is not 200, the response is HTML (a
+//! consent or block page), or the body is not RSS XML with a `<channel>`. A valid channel with no items is a successful, empty search.
 
 use std::fmt;
 
@@ -10,7 +9,7 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Weekday};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-use super::{Hit, NewsEndpoints, Via};
+use super::{Hit, NewsEndpoints};
 use crate::http::{CallCtx, Http, HttpError, Service};
 
 /// Attempts per query for transient failures (429, 5xx, network).
@@ -116,10 +115,7 @@ pub async fn search_detailed(
         )
         .await
         .map_err(|e| match e {
-            HttpError::Exhausted { .. }
-            | HttpError::BadRequest(_)
-            | HttpError::Blocked(_)
-            | HttpError::TooLarge { .. } => {
+            HttpError::Exhausted { .. } | HttpError::BadRequest(_) => {
                 fail(RssErrorKind::Transport(e.to_string()), None, None, None)
             }
         })?;
@@ -215,8 +211,6 @@ impl Item {
             source: self.source.trim().to_string(),
             rss_pub_ts: parse_pub_date(&self.pub_date),
             snippet: strip_html(&self.description),
-            via: Via::Rss,
-            newsapi_pub_ts: None,
         }
     }
 }

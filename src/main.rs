@@ -5,8 +5,10 @@ use clap::{Parser, Subcommand};
 use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
 use informed_pit::kalshi::Client;
-use informed_pit::llm::{Llm, Model, ANTHROPIC_BASE};
-use informed_pit::{config, db, report, run, status, universe};
+use informed_pit::llm::{
+    web_fetch_tool, web_search_tool, CallMeta, CallOpts, Llm, Model, ANTHROPIC_BASE,
+};
+use informed_pit::{analysis, config, db, report, review, run, status, universe};
 
 #[derive(Parser)]
 #[command(
@@ -38,9 +40,9 @@ enum Command {
     Pause,
     /// Clear the kill switch (kv flag and PAUSE file).
     Resume,
-    /// Manual reset of the LLM cap mark (spec section 10): investigations resume today. Spend at or over a
-    /// cap still stops them.
-    ResetCap,
+    /// Copy the database to `<data dir>/backups/pit-YYYY-MM-DD.db` now (the service does this daily) and
+    /// print the path; the 7 newest copies are kept.
+    Backup,
     /// Print the status JSON (what status.json holds).
     Status,
     /// Print the whole trail of one candidate.
@@ -49,6 +51,17 @@ enum Command {
         /// JSON instead of text.
         #[arg(long)]
         json: bool,
+    },
+    /// Run-level tables: funnel, verdict per policy, what buying every candidate would have made (25 contracts
+    /// at the candidate price) by bucket, labels and slippage. Asks Kalshi for missing results and caches the
+    /// final ones in the database.
+    Analysis {
+        /// JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Read results from the cache only; make no Kalshi requests.
+        #[arg(long)]
+        no_fetch: bool,
     },
     /// Print the verdict on the settled paper trades (provisional until the last trade settles).
     Verdict,
@@ -61,11 +74,26 @@ enum Command {
         #[arg(long, default_value = "config/universe.toml")]
         rules: PathBuf,
     },
-    /// One tiny Haiku and one tiny Sonnet JSON call (needs ANTHROPIC_API_KEY; costs well under one cent).
+    /// Four live calls (needs ANTHROPIC_API_KEY): a tiny Haiku and a tiny Sonnet JSON call, then one Sonnet
+    /// and one Haiku call that each use the web search tool once (Sonnet also has web fetch). Prints per call
+    /// the model served, tokens, searches billed, cost and latency, and ends with the total searches billed
+    /// (expected 2) and the spend. Costs about 3 cents and counts against today's and the run's caps.
     LlmSmoke,
-    /// One live Bing News RSS search for QUERY (no key needed; never calls NewsAPI.ai). Prints the hit count, how
-    /// many links resolve to publisher URLs, and for the first five whether the page's metadata gives a publish
-    /// time (fetches those five pages).
+    /// One live P3 search review (needs ANTHROPIC_API_KEY) of TICKER with a synthetic move: the real
+    /// SYSTEM_PROMPT_V2_SEARCH and user prompt, the same tools and limits as the service, on a 10 c rise to the
+    /// current mid over 5 minutes that started 5 minutes ago. Writes only its `llm_calls` row(s), no review row.
+    /// Prints the model served, tokens, searches billed, cost, latency, the number of text blocks in the final
+    /// reply, whether the JSON parsed, and the decision, probability and explaining-source count. Costs roughly
+    /// 10-50 cents and counts against the caps: run it before `start --confirm` to size the search limits.
+    ReviewSmoke {
+        /// Kalshi market ticker (an open market with a quote).
+        ticker: String,
+        /// Universe rules file (for the series tag).
+        #[arg(long, default_value = "config/universe.toml")]
+        rules: PathBuf,
+    },
+    /// One live Bing News RSS search for QUERY (no key needed). Prints the hit count and the newest and
+    /// oldest hit age.
     NewsSmoke {
         /// Search text, used as the RSS `q` as given.
         query: String,
@@ -82,10 +110,12 @@ async fn main() -> Result<()> {
         Command::Resume => pause_cmd(false),
         Command::Status => status_cmd(),
         Command::Report { candidate_id, json } => report_cmd(candidate_id, json),
+        Command::Analysis { json, no_fetch } => analysis_cmd(json, !no_fetch).await,
         Command::Verdict => verdict_cmd(),
-        Command::ResetCap => reset_cap_cmd(),
+        Command::Backup => backup_cmd(),
         Command::Universe { dry_run, rules } => universe_cmd(dry_run, &rules).await,
         Command::LlmSmoke => llm_smoke_cmd().await,
+        Command::ReviewSmoke { ticker, rules } => review_smoke_cmd(&ticker, &rules).await,
         Command::NewsSmoke { query } => news_smoke_cmd(&query).await,
     }
 }
@@ -144,7 +174,7 @@ fn pause_cmd(paused: bool) -> Result<()> {
     println!(
         "{}",
         if paused {
-            "paused: no new investigations (watching, scoring and settlement continue)"
+            "paused: no new investigations or label passes (watching, scoring and settlement continue)"
         } else {
             "resumed"
         }
@@ -152,19 +182,11 @@ fn pause_cmd(paused: bool) -> Result<()> {
     Ok(())
 }
 
-fn reset_cap_cmd() -> Result<()> {
+fn backup_cmd() -> Result<()> {
     let settings = config::Settings::from_env();
     let conn = open_db(&settings)?;
-    run::reset_cap(&conn, &EventLog::new(&settings.data_dir), now())?;
-    let still = run::cap_hit(&conn, &settings, now())?;
-    println!(
-        "cap mark cleared{}",
-        if still {
-            "; spend is still at or over a cap, so investigations stay off"
-        } else {
-            "; investigations resume"
-        }
-    );
+    let path = db::backup(&conn, &settings.data_dir, now())?;
+    println!("{}", path.display());
     Ok(())
 }
 
@@ -188,10 +210,29 @@ fn report_cmd(candidate_id: i64, json: bool) -> Result<()> {
     Ok(())
 }
 
+async fn analysis_cmd(json: bool, fetch: bool) -> Result<()> {
+    let settings = config::Settings::from_env();
+    let conn = open_db(&settings)?;
+    let http = Http::new(EventLog::new(&settings.data_dir));
+    // Hundreds of one-off market reads: keep their bodies out of the data dir's raw/ store.
+    let client = Client::new(&http).without_raw_bodies();
+    let v = analysis::build(&client, &conn, now(), fetch).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        print!("{}", analysis::text(&v));
+    }
+    Ok(())
+}
+
 fn verdict_cmd() -> Result<()> {
     let settings = config::Settings::from_env();
     let conn = open_db(&settings)?;
-    let v = run::load_verdict(&conn, now())?;
+    // JSON object keyed "P0".."P3".
+    let v: std::collections::BTreeMap<&str, _> = run::load_verdicts(&conn, now())?
+        .into_iter()
+        .map(|(p, v)| (p.as_str(), v))
+        .collect();
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
 }
@@ -235,6 +276,7 @@ async fn llm_smoke_cmd() -> Result<()> {
         "required": ["answer"],
         "additionalProperties": false
     });
+    let mut searches = 0;
     for model in [Model::Haiku, Model::Sonnet] {
         let (value, meta) = llm
             .json_call(
@@ -248,23 +290,173 @@ async fn llm_smoke_cmd() -> Result<()> {
             )
             .await
             .with_context(|| format!("{} call", model.id()))?;
-        println!(
-            "{}: served by {}, {} in / {} out tokens, ${:.6}, {} ms -> {}",
-            model.id(),
-            meta.model_used,
-            meta.usage.input_tokens,
-            meta.usage.output_tokens,
-            meta.cost_usd,
-            meta.latency_ms,
-            value
-        );
+        searches += meta.search_count;
+        print_smoke_call("json", model, &meta, &value);
     }
+    // The two kinds of tool call the service makes, each shrunk to one search: a search review (Sonnet, search
+    // and fetch) and a label pass (Haiku, search only).
+    let system = "Reply with a JSON object only";
+    let user = "Search the web once for the current UTC date on a news site, then reply with \
+                {\"date\": \"<YYYY-MM-DD>\", \"source\": \"<url>\"} as the last text.";
+    let sonnet_opts = CallOpts {
+        tools: vec![web_search_tool(1), web_fetch_tool(1, 4_000)],
+        effort: Some("low"),
+        search_max_uses: 1,
+        deadline_ts: None,
+    };
+    let haiku_opts = CallOpts {
+        tools: vec![web_search_tool(1)],
+        effort: None,
+        search_max_uses: 1,
+        deadline_ts: None,
+    };
+    for (label, model, max_tokens, opts) in [
+        ("search+fetch", Model::Sonnet, 2_000, &sonnet_opts),
+        ("search", Model::Haiku, 800, &haiku_opts),
+    ] {
+        let (value, meta) = llm
+            .tool_json_call(model, "smoke", None, system, user, max_tokens, opts)
+            .await
+            .with_context(|| format!("{} {label} call", model.id()))?;
+        searches += meta.search_count;
+        print_smoke_call(label, model, &meta, &value);
+    }
+    println!("searches billed in total: {searches} (expected 2)");
     println!(
         "spend today ${:.6}, this run ${:.6}",
         informed_pit::llm::spend_today(&conn),
         informed_pit::llm::spend_run(&conn)
     );
     Ok(())
+}
+
+/// `review-smoke`: see the command's doc. Costs roughly 10-50 cents; run it before `start --confirm` to size
+/// the search limits (`max_uses`, `max_content_tokens`).
+async fn review_smoke_cmd(ticker: &str, rules_path: &std::path::Path) -> Result<()> {
+    let settings = config::Settings::from_env();
+    anyhow::ensure!(
+        settings.anthropic_key.is_some(),
+        "ANTHROPIC_API_KEY is not set (put it in ~/.config/informed-pit/env)"
+    );
+    let rules_path = resolve_rules(rules_path);
+    let rules = universe::UniverseRules::load(&rules_path)
+        .with_context(|| format!("load {}", rules_path.display()))?;
+    let conn = open_db(&settings)?;
+    let log = EventLog::new(&settings.data_dir);
+    let http = Http::new(EventLog::new(&settings.data_dir));
+    let client = Client::new(&http);
+    let market = client
+        .get_market(ticker)
+        .await
+        .with_context(|| format!("market {ticker}"))?;
+    let mid = informed_pit::watcher::mid_c(market.yes_bid_c, market.yes_ask_c, market.last_c)
+        .with_context(|| format!("{ticker} has no quote"))?;
+    let mid_c = (mid.round() as i64).clamp(1, 99) as u32;
+    let from_c = (mid_c as i64 - 10).clamp(1, 99) as u32;
+    let category = client
+        .get_event_category(&conn, &market.event_ticker)
+        .await
+        .unwrap_or(None);
+    let series_tag = universe::tag_for(&rules, &market.series_ticker, category.as_deref());
+    let now = now();
+    let input = review::ReviewInputV2 {
+        direction: informed_pit::kalshi::Side::Yes,
+        move_start_ts: now - 300,
+        now,
+        markets: vec![review::ReviewMarket {
+            ticker: market.ticker.clone(),
+            title: market.title.clone(),
+            subtitle: market.subtitle.clone(),
+            rules: market.rules_primary.clone(),
+            from_c,
+            to_c: mid_c,
+            window_min: 5,
+            current_mid_c: Some(mid),
+        }],
+        bars_ticker: market.ticker.clone(),
+        bars: Vec::new(),
+        flow: informed_pit::features::OrderFlow {
+            max_print: 300,
+            n_prints: 5,
+            top_share: 0.5,
+        },
+        series_tag: series_tag.to_string(),
+    };
+    println!(
+        "{ticker}: {} (series tag {series_tag}), synthetic move {from_c} -> {mid_c} c over 5 min",
+        market.title
+    );
+    let llm = Llm::new(&http, &conn, &log, &settings, ANTHROPIC_BASE);
+    let result = llm
+        .tool_json_call(
+            Model::Sonnet,
+            "review_smoke",
+            None,
+            review::SYSTEM_PROMPT_V2_SEARCH,
+            &review::user_prompt_v2(&input),
+            review::SEARCH_MAX_TOKENS,
+            &review::search_call_opts(),
+        )
+        .await;
+    // The final reply is the newest review_smoke row; count its text blocks (citations split the answer).
+    let (calls, last_response): (i64, Option<String>) = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM llm_calls WHERE role = 'review_smoke' AND ts >= ?1),
+                (SELECT response_json FROM llm_calls WHERE role = 'review_smoke' ORDER BY id DESC LIMIT 1)",
+        [now],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let text_blocks = last_response
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .and_then(|v| v["content"].as_array().cloned())
+        .map(|c| c.iter().filter(|b| b["type"] == "text").count())
+        .unwrap_or(0);
+    match result {
+        Ok((value, meta)) => {
+            println!(
+                "served by {}, {} in / {} out tokens, {} searches billed, ${:.4}, {} ms, {} request(s)",
+                meta.model_used,
+                meta.usage.input_tokens,
+                meta.usage.output_tokens,
+                meta.search_count,
+                meta.cost_usd,
+                meta.latency_ms,
+                meta.call_ids.len(),
+            );
+            println!("text blocks in the final reply: {text_blocks}");
+            println!("JSON parsed: yes");
+            let explaining = value["explaining_sources"].as_array().map_or(0, Vec::len);
+            println!(
+                "decision {}, probability {}, explaining_sources {explaining}",
+                value["decision"], value["probability"]
+            );
+            Ok(())
+        }
+        Err(e) => {
+            let spent: f64 = conn.query_row(
+                "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE role = 'review_smoke' AND ts >= ?1",
+                [now],
+                |r| r.get(0),
+            )?;
+            println!("{calls} request(s), ${spent:.4} spent");
+            println!("text blocks in the final reply: {text_blocks}");
+            println!("JSON parsed: no ({e})");
+            Err(anyhow::anyhow!("review smoke failed: {e}"))
+        }
+    }
+}
+
+fn print_smoke_call(label: &str, model: Model, meta: &CallMeta, value: &serde_json::Value) {
+    println!(
+        "{label}: {} served by {}, {} in / {} out tokens, {} searches billed, ${:.6}, {} ms -> {value}",
+        model.id(),
+        meta.model_used,
+        meta.usage.input_tokens,
+        meta.usage.output_tokens,
+        meta.search_count,
+        meta.cost_usd,
+        meta.latency_ms,
+    );
 }
 
 async fn news_smoke_cmd(query: &str) -> Result<()> {
@@ -301,41 +493,6 @@ async fn news_smoke_cmd(query: &str) -> Result<()> {
             res.hits.len()
         );
     }
-    let resolved: Vec<(&informed_pit::news::Hit, Option<String>)> = res
-        .hits
-        .iter()
-        .map(|h| (h, informed_pit::news::article::resolve_link(&h.link).ok()))
-        .collect();
-    let n_resolved = resolved.iter().filter(|(_, u)| u.is_some()).count();
-    println!(
-        "{n_resolved} of {} links resolve to publisher URLs",
-        res.hits.len()
-    );
-    let mut with_time = 0;
-    let mut fetched = 0;
-    for (h, url) in resolved.iter().filter(|(_, u)| u.is_some()).take(5) {
-        let url = url.as_deref().unwrap_or_default();
-        match informed_pit::news::article::fetch(&http, url, 0).await {
-            Ok(page) => {
-                fetched += 1;
-                let meta = informed_pit::news::pubtime::extract_pub_ts(&page.html);
-                with_time += usize::from(meta.is_some());
-                let delta_h = match (meta, h.rss_pub_ts) {
-                    (Some((m, _)), Some(r)) => format!("{:+.2} h", (m - r) as f64 / 3600.0),
-                    _ => "n/a".to_string(),
-                };
-                println!(
-                    "  {} | rss pub {:?} | page time {:?} | page minus rss {delta_h} | text {} chars | {url}",
-                    h.source,
-                    h.rss_pub_ts,
-                    meta,
-                    page.text.chars().count()
-                );
-            }
-            Err(e) => println!("  {} | fetch failed: {e:#} | {url}", h.source),
-        }
-    }
-    println!("of the first 5 resolved links: {fetched} fetched, {with_time} with a metadata publish time");
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

@@ -1,25 +1,39 @@
-//! `status.json` for wall tile 17 (spec section 12): built from the database, written atomically every minute.
+//! `status.json` for wall tile 15 (spec section 12): built from the database, written atomically every minute.
+//!
+//! Four policies are paper-traded side by side: P0 the run-1 control (run-1 rules and review, run-1 book walk), P1
+//! the R4 prefilter rules alone, P2 the rules plus a Sonnet bars-only review (v2 prompt), P3 the rules plus a
+//! Sonnet review with web search. The headline `verdict` is P3's; `verdicts` and `policies[]` carry all four.
 //!
 //! Definitions the tile relies on:
-//! - **lights** (`ok` / `warn` / `down`, or `off` when the phase switches the part off): the watcher, scorer and
-//!   settlement are periodic, judged on the age of their last success (heartbeat in `kv`) against their period
-//!   (ok within 3 periods and no error in the last hour, warn within 10 periods, else down). RSS, NewsAPI,
-//!   Haiku and Sonnet only run for candidates, so they are judged on the last hour: no failure is ok (idle
-//!   included), failures next to successes warn, only failures is down. A missing key overrides that: no
-//!   `ANTHROPIC_API_KEY` while the run is active puts Haiku and Sonnet at down (no investigation can work),
-//!   and no `NEWSAPI_AI_KEY` puts NewsAPI at off (the fallback is not configured).
-//! - **today**: candidates created on the current UTC day by status; `unexplained` counts those reviewed by
-//!   Sonnet on the Unexplained branch (they end as `bought` or `no_buy`); `dedup_suppressed` counts suppressed
-//!   repeat scores.
-//! - **funnel** (run totals): `math_pit` candidates created in the run window, `to_sonnet` of those the ones
-//!   with a Sonnet review on the Unexplained branch, `paper_buys` paper trades opened in the run window.
-//! - **trades**: `settled` counts every settlement, `voids` those that resolved neither yes nor no (R21: left
-//!   out of the verdict's `n`, its range and the win rate).
+//! - **lights** (`ok` / `warn` / `down`, or `off` when the phase switches the part off): the watcher, scorer,
+//!   settlement and labeller are periodic, judged on the age of their last success (heartbeat in `kv`) against
+//!   their period (ok within 3 periods and no error in the last hour, warn within 10 periods, else down). The
+//!   labeller (period 60 s) writes no heartbeat while paused, not started or finished, so it is `off` then
+//!   rather than down. RSS, Haiku, Sonnet and the search tool only run for candidates, so they are judged on
+//!   the last hour: no failure is ok (idle included), failures next to successes warn, only failures is down.
+//!   `search` is the activity of `llm_calls` rows with `search_count > 0`. An LLM call fails only when its
+//!   status is not `ok` or `pause_turn` (a resumed server tool loop is a success). A missing key overrides
+//!   that: no `ANTHROPIC_API_KEY` while the run is active puts Haiku and Sonnet at down (no investigation
+//!   can work).
+//! - **today**: candidates created on the current UTC day by status (`decided`, `stale`, `failed`, `queued`);
+//!   `bought_by_policy` counts `policy_decisions` rows with decision `buy` for those candidates;
+//!   `dedup_suppressed` counts suppressed repeat scores.
+//! - **funnel** (run totals): `math_pit` candidates created in the run window, `prefilter_passed` of those the
+//!   ones whose P1 decision row has `prefilter_ok = 1`, `p3_buys` P3 paper trades opened in the run window.
+//! - **trades**: all-policy totals; `settled` counts every settlement, `voids` those that resolved neither
+//!   yes nor no (R21: left out of a verdict's `n`, its range and the win rate). `policies[]` splits the same
+//!   counts per policy (plus `open` and `pnl_c`) next to that policy's verdict.
+//! - **labels**: run-window candidates by derived label (`labels::label_of`), and `labels` rows by status
+//!   (`passes_pending` = `pending`, `passes_deferred` = `cap_deferred`).
+//! - **spend**: LLM spend in USD and web searches (`llm_calls.search_count`) today and over the run;
+//!   `search_allowed` is false once day or run spend passes 80 % of its cap (new P3 searches stop).
 //! - **series.days**: one point per UTC day of the run. `open_mtm_c` is the unrealised P&L of positions open at
-//!   the end of that day, marked at the last stored mid (`contracts x mid - cost - fee`). Spend is LLM spend
-//!   (NewsAPI.ai is the free tier, so it costs nothing); `net_after_costs_cum_c = pnl_cum_c - spend in cents`.
+//!   the end of that day, marked at the last stored mid (`contracts x mid - cost - fee`). `pnl_cum_c`,
+//!   `win_rate_cum` and the `ci_*` fields are P3's; `pnl_cum_c_by_policy` is the settled P&L up to that day's
+//!   end for each policy. Spend is LLM spend; `net_after_costs_cum_c = pnl_cum_c - spend in cents`.
 //! - **score_hist**: scores stored in the last 24 h in 10-point buckets from 40 (empty when there are none).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -27,8 +41,9 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 use crate::config::Settings;
+use crate::labels::{self, Label};
 use crate::llm::Model;
-use crate::news::newsapi;
+use crate::policy::Policy;
 use crate::run::{self, day_start, utc_date, Phase, DAY_S, KV_DEDUP_PREFIX, KV_HB_PREFIX};
 
 const HOUR_S: i64 = 3600;
@@ -54,10 +69,14 @@ fn activity_light(ok_1h: i64, failed_1h: i64) -> &'static str {
     }
 }
 
+/// SQL fragment: an LLM call that did not fail (a `pause_turn` is a resumed tool loop, not a failure).
+const LLM_OK: &str = "status IN ('ok', 'pause_turn')";
+
 fn lights(
     conn: &Connection,
     settings: &Settings,
     phase: Phase,
+    paused: bool,
     now: i64,
 ) -> rusqlite::Result<Value> {
     let hour = now - HOUR_S;
@@ -88,13 +107,32 @@ fn lights(
         }
         let ok = count(
             conn,
-            "SELECT COUNT(*) FROM llm_calls WHERE model_requested = ?1 AND ts >= ?2 AND status = 'ok'",
+            &format!("SELECT COUNT(*) FROM llm_calls WHERE model_requested = ?1 AND ts >= ?2 AND {LLM_OK}"),
             params![model.id(), hour],
         )?;
         let failed = count(
             conn,
-            "SELECT COUNT(*) FROM llm_calls WHERE model_requested = ?1 AND ts >= ?2 AND status != 'ok'",
+            &format!(
+                "SELECT COUNT(*) FROM llm_calls WHERE model_requested = ?1 AND ts >= ?2 AND NOT ({LLM_OK})"
+            ),
             params![model.id(), hour],
+        )?;
+        Ok(activity_light(ok, failed))
+    };
+    let search = || -> rusqlite::Result<&'static str> {
+        let ok = count(
+            conn,
+            &format!(
+                "SELECT COUNT(*) FROM llm_calls WHERE search_count > 0 AND ts >= ?1 AND {LLM_OK}"
+            ),
+            [hour],
+        )?;
+        let failed = count(
+            conn,
+            &format!(
+                "SELECT COUNT(*) FROM llm_calls WHERE search_count > 0 AND ts >= ?1 AND NOT ({LLM_OK})"
+            ),
+            [hour],
         )?;
         Ok(activity_light(ok, failed))
     };
@@ -110,13 +148,14 @@ fn lights(
         "watcher": periodic("watcher", 60, watching)?,
         "scorer": periodic("scorer", 60, watching)?,
         "rss": searches("rss")?,
-        "newsapi": if settings.newsapi_key.is_some() {
-            searches("newsapi")?
-        } else {
-            "off"
-        },
         "haiku": llm(Model::Haiku)?,
         "sonnet": llm(Model::Sonnet)?,
+        "search": search()?,
+        "labeller": periodic(
+            "labeller",
+            60,
+            !paused && !matches!(phase, Phase::NotStarted | Phase::Finished),
+        )?,
         "settlement": periodic("settlement", 600, phase != Phase::Finished)?,
     }))
 }
@@ -130,6 +169,18 @@ fn today(conn: &Connection, now: i64) -> rusqlite::Result<Value> {
             params![from, to, status],
         )
     };
+    let bought = |policy: Policy| {
+        count(
+            conn,
+            "SELECT COUNT(*) FROM policy_decisions d JOIN candidates c ON c.id = d.candidate_id
+             WHERE c.created_ts >= ?1 AND c.created_ts < ?2 AND d.policy = ?3 AND d.decision = 'buy'",
+            params![from, to, policy.as_str()],
+        )
+    };
+    let mut bought_by_policy = serde_json::Map::new();
+    for p in Policy::ALL {
+        bought_by_policy.insert(p.as_str().to_string(), json!(bought(p)?));
+    }
     let dedup = run::kv_i64(conn, &format!("{KV_DEDUP_PREFIX}{}", utc_date(now)))?.unwrap_or(0);
     Ok(json!({
         "candidates": count(
@@ -137,24 +188,17 @@ fn today(conn: &Connection, now: i64) -> rusqlite::Result<Value> {
             "SELECT COUNT(*) FROM candidates WHERE created_ts >= ?1 AND created_ts < ?2",
             params![from, to],
         )?,
-        "explained": by_status("explained")?,
-        "unexplained": count(
-            conn,
-            "SELECT COUNT(DISTINCT c.id) FROM candidates c JOIN sonnet_reviews r ON r.candidate_id = c.id
-             WHERE c.created_ts >= ?1 AND c.created_ts < ?2 AND r.branch = 'unexplained'",
-            params![from, to],
-        )?,
-        "bought": by_status("bought")?,
-        "no_buy": by_status("no_buy")?,
+        "decided": by_status("decided")?,
         "stale": by_status("stale")?,
         "failed": by_status("failed")?,
-        "cap_skipped": by_status("cap_skipped")?,
+        "queued": by_status("queued")?,
+        "bought_by_policy": bought_by_policy,
         "dedup_suppressed": dedup,
     }))
 }
 
-/// Funnel counts for run-window candidates and trades whose event (creation, first Unexplained review,
-/// trade opening) falls in `[from, to)`.
+/// Funnel counts for run-window candidates and trades whose event (creation, trade opening) falls in
+/// `[from, to)`.
 fn funnel(conn: &Connection, window: (i64, i64), from: i64, to: i64) -> rusqlite::Result<Value> {
     let (start, end) = window;
     Ok(json!({
@@ -164,19 +208,17 @@ fn funnel(conn: &Connection, window: (i64, i64), from: i64, to: i64) -> rusqlite
              AND created_ts >= ?3 AND created_ts < ?4",
             params![start, end, from, to],
         )?,
-        "to_sonnet": count(
+        "prefilter_passed": count(
             conn,
-            "SELECT COUNT(*) FROM (
-                 SELECT r.candidate_id, MIN(r.ts) AS first_ts FROM sonnet_reviews r
-                 JOIN candidates c ON c.id = r.candidate_id
-                 WHERE r.branch = 'unexplained' AND c.created_ts >= ?1 AND c.created_ts < ?2
-                 GROUP BY r.candidate_id)
-             WHERE first_ts >= ?3 AND first_ts < ?4",
+            "SELECT COUNT(*) FROM candidates c WHERE c.created_ts >= ?1 AND c.created_ts < ?2
+             AND c.created_ts >= ?3 AND c.created_ts < ?4
+             AND EXISTS (SELECT 1 FROM policy_decisions d
+                         WHERE d.candidate_id = c.id AND d.policy = 'P1' AND d.prefilter_ok = 1)",
             params![start, end, from, to],
         )?,
-        "paper_buys": count(
+        "p3_buys": count(
             conn,
-            "SELECT COUNT(*) FROM paper_trades WHERE opened_ts >= ?1 AND opened_ts < ?2
+            "SELECT COUNT(*) FROM paper_trades WHERE policy = 'P3' AND opened_ts >= ?1 AND opened_ts < ?2
              AND opened_ts >= ?3 AND opened_ts < ?4",
             params![start, end, from, to],
         )?,
@@ -232,19 +274,32 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
     while d <= last {
         let day_end = (d + DAY_S).min(last + 1);
         let f = funnel(conn, (start, end), d, d + DAY_S)?;
-        let settled = run::settled_trades(conn, day_end)?;
+        let settled = run::settled_trades(conn, Some(Policy::P3), day_end)?;
         let v = run::verdict(&settled);
         // Voids are not wins or losses (ruling R21).
         let decided: Vec<_> = settled.iter().filter(|t| !t.void).collect();
         let wins = decided.iter().filter(|t| t.pnl_c > 0).count();
         let win_rate = (!decided.is_empty()).then(|| wins as f64 / decided.len() as f64);
         let spend = run::spend_between(conn, start, day_end)?;
+        let mut by_policy = serde_json::Map::new();
+        for p in Policy::ALL {
+            let pnl: i64 = if p == Policy::P3 {
+                v.pnl_c
+            } else {
+                run::settled_trades(conn, Some(p), day_end)?
+                    .iter()
+                    .map(|t| t.pnl_c)
+                    .sum()
+            };
+            by_policy.insert(p.as_str().to_string(), json!(pnl));
+        }
         days.push(json!({
             "date": utc_date(d),
             "math_pit": f["math_pit"],
-            "to_sonnet": f["to_sonnet"],
-            "paper_buys": f["paper_buys"],
+            "prefilter_passed": f["prefilter_passed"],
+            "p3_buys": f["p3_buys"],
             "pnl_cum_c": v.pnl_c,
+            "pnl_cum_c_by_policy": by_policy,
             "open_mtm_c": open_mtm_c(conn, day_end)?,
             "win_rate_cum": win_rate,
             "pnl_per_contract_cum_c": v.mean_c_per_contract,
@@ -256,6 +311,82 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
         d += DAY_S;
     }
     Ok(days)
+}
+
+/// One entry per policy, P0 first: settled and open trades, voids, settled P&L and the verdict.
+fn policies(conn: &Connection, verdicts: &BTreeMap<Policy, run::Verdict>) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for p in Policy::ALL {
+        let settled = |extra: &str| {
+            count(
+                conn,
+                &format!(
+                    "SELECT COUNT(*) FROM settlements s JOIN paper_trades t ON t.id = s.trade_id
+                     WHERE t.policy = ?1 {extra}"
+                ),
+                [p.as_str()],
+            )
+        };
+        out.push(json!({
+            "policy": p.as_str(),
+            "settled": settled("")?,
+            "open": count(
+                conn,
+                "SELECT COUNT(*) FROM paper_trades WHERE policy = ?1 AND status = 'open'",
+                [p.as_str()],
+            )?,
+            "voids": settled("AND s.result NOT IN ('yes', 'no')")?,
+            "pnl_c": count(
+                conn,
+                "SELECT COALESCE(SUM(s.pnl_c), 0) FROM settlements s JOIN paper_trades t ON t.id = s.trade_id
+                 WHERE t.policy = ?1",
+                [p.as_str()],
+            )?,
+            "verdict": serde_json::to_value(&verdicts[&p])?,
+        }));
+    }
+    Ok(out)
+}
+
+/// Derived labels of the run-window candidates and the label passes still to run.
+fn label_counts(conn: &Connection, window: Option<(i64, i64)>) -> rusqlite::Result<Value> {
+    let (start, end) = window.unwrap_or((0, 0));
+    let mut stmt =
+        conn.prepare("SELECT id FROM candidates WHERE created_ts >= ?1 AND created_ts < ?2")?;
+    let ids = stmt
+        .query_map([start, end], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut n: BTreeMap<&'static str, i64> = BTreeMap::new();
+    for id in ids {
+        *n.entry(labels::label_of(conn, id)?.as_str()).or_default() += 1;
+    }
+    let get = |l: Label| n.get(l.as_str()).copied().unwrap_or(0);
+    let passes = |status: &str| {
+        count(
+            conn,
+            "SELECT COUNT(*) FROM labels l JOIN candidates c ON c.id = l.candidate_id
+             WHERE l.status = ?1 AND c.created_ts >= ?2 AND c.created_ts < ?3",
+            params![status, start, end],
+        )
+    };
+    Ok(json!({
+        "explained_at_review": get(Label::ExplainedAtReview),
+        "explained_before_move": get(Label::ExplainedBeforeMove),
+        "explained_later": get(Label::ExplainedLater),
+        "never_explained": get(Label::NeverExplained),
+        "incomplete": get(Label::Incomplete),
+        "passes_pending": passes("pending")?,
+        "passes_deferred": passes("cap_deferred")?,
+    }))
+}
+
+/// Web searches (`llm_calls.search_count`) with `since <= ts < until`.
+fn searches_between(conn: &Connection, since: i64, until: i64) -> rusqlite::Result<i64> {
+    count(
+        conn,
+        "SELECT COALESCE(SUM(search_count), 0) FROM llm_calls WHERE ts >= ?1 AND ts < ?2",
+        params![since, until],
+    )
 }
 
 fn score_hist(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
@@ -317,12 +448,14 @@ pub fn build(conn: &Connection, settings: &Settings, now: i64) -> Result<Value> 
     let day = window
         .filter(|(s, _)| now >= *s)
         .map(|(s, _)| (now - s) / DAY_S + 1);
-    let day_from = day_start(now);
     let funnel_total = match window {
         Some(w) => funnel(conn, w, i64::MIN, i64::MAX)?,
-        None => json!({"math_pit": 0, "to_sonnet": 0, "paper_buys": 0}),
+        None => json!({"math_pit": 0, "prefilter_passed": 0, "p3_buys": 0}),
     };
-    let verdict = run::load_verdict(conn, now)?;
+    let verdicts = run::load_verdicts(conn, now)?;
+    let verdicts_json: BTreeMap<&str, &run::Verdict> =
+        verdicts.iter().map(|(p, v)| (p.as_str(), v)).collect();
+    let run_since = window.map_or(0, |w| w.0);
     Ok(json!({
         "phase": phase.as_str(),
         "day": day,
@@ -330,7 +463,7 @@ pub fn build(conn: &Connection, settings: &Settings, now: i64) -> Result<Value> 
         "run_end": window.map(|w| w.1),
         "paused": paused,
         "cap_hit": run::cap_hit(conn, settings, now)?,
-        "lights": lights(conn, settings, phase, now)?,
+        "lights": lights(conn, settings, phase, paused, now)?,
         "today": today(conn, now)?,
         "trades": {
             "open": run::open_trades(conn)?,
@@ -342,25 +475,18 @@ pub fn build(conn: &Connection, settings: &Settings, now: i64) -> Result<Value> 
             )?,
             "pnl_c": count(conn, "SELECT COALESCE(SUM(pnl_c), 0) FROM settlements", [])?,
         },
-        "verdict": serde_json::to_value(&verdict)?,
+        "verdict": serde_json::to_value(&verdicts[&Policy::P3])?,
+        "verdicts": serde_json::to_value(&verdicts_json)?,
+        "policies": policies(conn, &verdicts)?,
+        "labels": label_counts(conn, window)?,
+        "search_allowed": run::search_allowed(conn, settings, now)?,
         "spend": {
             "today_usd": run::spend_today(conn, now)?,
             "run_usd": run::spend_run(conn, now)?,
             "day_cap": settings.daily_usd_cap,
             "run_cap": settings.run_usd_cap,
-        },
-        "newsapi": {
-            "tokens_remaining": run::kv_i64(conn, "newsapi_tokens_remaining")?.unwrap_or(newsapi::START_TOKENS),
-            "fallbacks_today": count(
-                conn,
-                "SELECT COUNT(*) FROM searches WHERE source = 'newsapi' AND ts >= ?1 AND ts < ?2",
-                params![day_from, day_from + DAY_S],
-            )?,
-            "tokens_today": count(
-                conn,
-                "SELECT COALESCE(SUM(tokens_used), 0) FROM searches WHERE source = 'newsapi' AND ts >= ?1 AND ts < ?2",
-                params![day_from, day_from + DAY_S],
-            )?,
+            "searches_today": searches_between(conn, day_start(now), day_start(now) + DAY_S)?,
+            "searches_run": searches_between(conn, run_since, now + 1)?,
         },
         "funnel": funnel_total,
         "series": {"days": series(conn, phase, now)?},

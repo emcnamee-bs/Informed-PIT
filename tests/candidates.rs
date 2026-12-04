@@ -1,6 +1,7 @@
 use informed_pit::candidates::{expire_old, next_queued, on_score, Outcome, DAILY_CAP};
 use informed_pit::db;
 use informed_pit::eventlog::EventLog;
+use informed_pit::features::OrderFlow;
 use informed_pit::kalshi::Side;
 use informed_pit::score::Score;
 use rusqlite::{params, Connection};
@@ -42,7 +43,19 @@ fn yes(total: f64, to_c: u32, now: i64) -> Score {
 }
 
 fn feed(c: &Connection, l: &EventLog, ticker: &str, event: &str, s: &Score, now: i64) -> Outcome {
-    on_score(c, l, ticker, event, s, now, THR, DAILY_CAP).unwrap()
+    on_score(
+        c,
+        l,
+        ticker,
+        event,
+        "news",
+        s,
+        &OrderFlow::default(),
+        now,
+        THR,
+        DAILY_CAP,
+    )
+    .unwrap()
 }
 
 fn count(c: &Connection, sql: &str) -> i64 {
@@ -418,7 +431,7 @@ fn queued_expires_after_20min() {
     // Only queued candidates expire.
     c.execute(
         "INSERT INTO candidates (event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts)
-         VALUES ('X', 'yes', 0, 90, 'bought', ?1, ?1)",
+         VALUES ('X', 'yes', 0, 90, 'decided', ?1, ?1)",
         params![T0],
     )
     .unwrap();
@@ -450,19 +463,88 @@ fn queued_expires_after_20min() {
 }
 
 #[test]
+fn queue_timeout_records_one_no_buy_per_policy() {
+    let (_d, c, l) = setup();
+    let Outcome::NewCandidate(id) = feed(&c, &l, "M1", "EV", &yes(85.0, 60, T0), T0) else {
+        panic!()
+    };
+    // An earlier attempt already recorded P1: it keeps its row.
+    c.execute(
+        "INSERT INTO policy_decisions (candidate_id, policy, ts, decision, reason, side)
+         VALUES (?1, 'P1', ?2, 'no_buy', 'prefilter:side_price', 'yes')",
+        params![id, T0],
+    )
+    .unwrap();
+    assert_eq!(expire_old(&c, &l, T0 + 20 * 60 + 1).unwrap(), 1);
+    let rows = |c: &Connection| -> Vec<(String, String, String)> {
+        c.prepare(
+            "SELECT policy, decision, reason FROM policy_decisions WHERE candidate_id = ?1 ORDER BY policy",
+        )
+        .unwrap()
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let got = rows(&c);
+    assert_eq!(got.len(), 4);
+    for (p, d, r) in &got {
+        if p == "P1" {
+            assert_eq!(r, "prefilter:side_price");
+        } else {
+            assert_eq!((d.as_str(), r.as_str()), ("no_buy", "queue_timeout"), "{p}");
+        }
+    }
+    assert_eq!(
+        count(
+            &c,
+            "SELECT COUNT(*) FROM events WHERE kind = 'policy_decision'"
+        ),
+        3
+    );
+    // A second call changes nothing.
+    assert_eq!(expire_old(&c, &l, T0 + 30 * 60).unwrap(), 0);
+    assert_eq!(rows(&c), got);
+}
+
+#[test]
 fn daily_cap_comes_from_the_setting() {
     let (_d, c, l) = setup();
     for i in 0..2 {
         let now = T0 + i;
         let ev = format!("EV{i}");
         assert!(matches!(
-            on_score(&c, &l, "M", &ev, &yes(85.0, 60, now), now, THR, 2).unwrap(),
+            on_score(
+                &c,
+                &l,
+                "M",
+                &ev,
+                "news",
+                &yes(85.0, 60, now),
+                &OrderFlow::default(),
+                now,
+                THR,
+                2,
+            )
+            .unwrap(),
             Outcome::NewCandidate(_)
         ));
     }
     let now = T0 + 10;
     assert_eq!(
-        on_score(&c, &l, "M", "EV2", &yes(85.0, 60, now), now, THR, 2).unwrap(),
+        on_score(
+            &c,
+            &l,
+            "M",
+            "EV2",
+            "news",
+            &yes(85.0, 60, now),
+            &OrderFlow::default(),
+            now,
+            THR,
+            2,
+        )
+        .unwrap(),
         Outcome::DailyCapSkipped
     );
 }
@@ -485,4 +567,66 @@ fn steady_state_same_move_for_3_days_creates_one_candidate() {
     assert_eq!((new, dedup, other), (1, 4_319, 0));
     assert_eq!(count(&c, "SELECT COUNT(*) FROM candidates"), 1);
     assert_eq!(count(&c, "SELECT COUNT(*) FROM candidate_markets"), 1);
+}
+
+#[test]
+fn on_score_stores_series_tag() {
+    let (_d, c, l) = setup();
+    let out = on_score(
+        &c,
+        &l,
+        "KXHORMUZWEEKLY-X",
+        "KXHORMUZWEEKLY-EV",
+        "tracker",
+        &yes(85.0, 60, T0),
+        &OrderFlow::default(),
+        T0,
+        THR,
+        DAILY_CAP,
+    )
+    .unwrap();
+    assert!(matches!(out, Outcome::NewCandidate(_)));
+    let tag: String = c
+        .query_row("SELECT series_tag FROM candidates", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tag, "tracker");
+}
+
+#[test]
+fn score_json_carries_order_flow() {
+    let (_d, c, l) = setup();
+    let flow = OrderFlow {
+        max_print: 300,
+        n_prints: 3,
+        top_share: 0.5,
+    };
+    let out = on_score(
+        &c,
+        &l,
+        "M1",
+        "EV",
+        "news",
+        &yes(85.0, 60, T0),
+        &flow,
+        T0,
+        THR,
+        DAILY_CAP,
+    )
+    .unwrap();
+    assert!(matches!(out, Outcome::NewCandidate(_)));
+    let one = |sql: &str| -> serde_json::Value {
+        let text: String = c.query_row(sql, [], |r| r.get(0)).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let parts = one("SELECT parts_json FROM scores");
+    let member = one("SELECT score_json FROM candidate_markets");
+    for v in [&parts, &member] {
+        assert_eq!(v["max_print"], 300);
+        assert_eq!(v["n_prints"], 3);
+        assert_eq!(v["top_share"], 0.5);
+    }
+    assert_eq!(
+        one("SELECT features_json FROM candidates"),
+        serde_json::json!(flow)
+    );
 }

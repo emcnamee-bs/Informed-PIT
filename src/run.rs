@@ -3,24 +3,29 @@
 //! **Timeline.** `start --confirm` stores `run_start_ts` and `run_end_ts = start + 30 days` in `kv`. Before
 //! that the service is [`Phase::NotStarted`]: it watches and scores (warm-up for the 24 h history) but creates
 //! no candidates. During the 30 days it is [`Phase::Active`]. After the end it is [`Phase::SettlementOnly`]
-//! while paper trades are open (watcher, scorer and investigator off; settlement and status on), then
-//! [`Phase::Finished`].
+//! while paper trades are open, a candidate is being investigated or a label pass is still to run (watcher,
+//! scorer and investigator off; settlement, labelling and status on), then [`Phase::Finished`].
 //!
 //! **Service design.** A rusqlite `Connection` is not `Send`, so the service runs on a current-thread runtime
-//! inside one `LocalSet`, as three cooperative `spawn_local` tasks, each with its **own connection** to the
+//! inside one `LocalSet`, as four cooperative `spawn_local` tasks, each with its **own connection** to the
 //! same WAL database (WAL lets them read while another writes; the 5 s busy timeout covers write overlap):
 //!
 //! - **minute task**: at every UTC minute boundary, watcher tick, then score every active market, then
 //!   `on_score`; `expire_old` (in every phase); settlement every 10 minutes; `status.json` every minute. A tick that
 //!   overruns skips the missed minute(s) (logged as `tick_overrun`; the watcher logs the gaps itself).
-//! - **investigator task**: pulls the next queued candidate while the run is active, not paused and under the
-//!   LLM caps, and runs it to its end. An investigation takes minutes; because it awaits network I/O, the
+//! - **investigator task**: pulls the next queued candidate while the run is active and not paused, and runs
+//!   it to its end through all four policies (a refused LLM call is that policy's `cap_skipped:<scope>`; P3's
+//!   search review stops at 80 % of a cap). An investigation takes minutes; because it awaits network I/O, the
 //!   minute task keeps ticking meanwhile.
-//! - **daily task**: universe refresh at 06:00 UTC (retried every 15 minutes after a failure) and the 60-day
-//!   prune. The first refresh runs before any task starts (cold category cache: ~10 minutes).
+//! - **labeller task**: every 60 s, [`labels::run_due`] in every phase except not-started and finished, unless
+//!   paused; heartbeat `hb:labeller`.
+//! - **daily task**: database backup, universe refresh at 06:00 UTC (retried every 15 minutes after a
+//!   failure) and the 60-day prune. The first refresh runs before any task starts (cold category cache:
+//!   ~10 minutes).
 //!
-//! The HTTP layer (and its per-service rate gates) is shared by all three tasks.
+//! The HTTP layer (and its per-service rate gates) is shared by all four tasks.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -32,11 +37,13 @@ use serde_json::json;
 
 use crate::config::Settings;
 use crate::eventlog::EventLog;
+use crate::features::{self, OrderFlow};
 use crate::http::Http;
-use crate::investigate::{self, Deps, FinalStatus};
+use crate::investigate::{self, Deps};
 use crate::news::NewsEndpoints;
+use crate::policy::Policy;
 use crate::universe::UniverseRules;
-use crate::{candidates, db, kalshi, llm, paper, score, status, universe, watcher};
+use crate::{candidates, db, kalshi, labels, llm, paper, score, status, universe, watcher};
 
 pub const DAY_S: i64 = 86_400;
 /// Length of the run (new candidates), in days.
@@ -52,17 +59,17 @@ pub const PAUSE_FILE: &str = "PAUSE";
 const KV_START: &str = "run_start_ts";
 const KV_END: &str = "run_end_ts";
 const KV_PAUSED: &str = "paused";
-/// UTC day index (`ts / 86400`) on which an investigation ended `cap_skipped`; investigation stays off that day.
-const KV_CAP_HIT_DAY: &str = "cap_hit_day";
 /// Prefix of the per-UTC-date count of `dedup_suppressed` score outcomes (`dedup_suppressed:YYYY-MM-DD`).
 pub const KV_DEDUP_PREFIX: &str = "dedup_suppressed:";
-/// Prefix of the heartbeat keys: last successful run of a loop part (`hb:watcher`, `hb:scorer`, `hb:settlement`).
+/// Prefix of the heartbeat keys: last successful run of a loop part (`hb:watcher`, `hb:scorer`, `hb:settlement`,
+/// `hb:labeller`).
 pub const KV_HB_PREFIX: &str = "hb:";
 
 const SETTLE_EVERY_S: i64 = 10 * 60;
 const UNIVERSE_HOUR_UTC: i64 = 6;
 const UNIVERSE_RETRY_S: i64 = 15 * 60;
 const INVESTIGATOR_IDLE: Duration = Duration::from_secs(10);
+const LABELLER_EVERY: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------------------------------------
 // kv helpers
@@ -155,7 +162,17 @@ fn investigating(conn: &Connection) -> rusqlite::Result<i64> {
     )
 }
 
-/// The phase at `now` (UTC unix seconds). Finished = after the end with no open paper trade.
+/// Label passes still to run or retry (`pending`, `error`, `cap_deferred`). `failed` and `expired` are final.
+fn open_label_passes(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM labels WHERE status IN ('pending', 'error', 'cap_deferred')",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// The phase at `now` (UTC unix seconds). Finished = after the end with no open paper trade, no candidate
+/// being investigated and no label pass left to run.
 pub fn phase(conn: &Connection, now: i64) -> rusqlite::Result<Phase> {
     let Some((start, end)) = run_window(conn)? else {
         return Ok(Phase::NotStarted);
@@ -166,7 +183,7 @@ pub fn phase(conn: &Connection, now: i64) -> rusqlite::Result<Phase> {
         Phase::Active {
             day: (now - start) / DAY_S + 1,
         }
-    } else if open_trades(conn)? > 0 || investigating(conn)? > 0 {
+    } else if open_trades(conn)? > 0 || investigating(conn)? > 0 || open_label_passes(conn)? > 0 {
         Phase::SettlementOnly
     } else {
         Phase::Finished
@@ -261,71 +278,43 @@ pub fn spend_run(conn: &Connection, now: i64) -> rusqlite::Result<f64> {
     spend_between(conn, since, now + 1)
 }
 
-/// The LLM cap is hit: day or run spend at its cap, or an investigation ended `cap_skipped` today (the
-/// governor refuses a call whose estimate would cross the cap before spend reaches it).
+/// Share of a cap at which new P3 search reviews stop (spec section 9); bars-only reviews and labelling
+/// passes continue to 100 %.
+pub const SEARCH_PRESSURE: f64 = 0.8;
+
+/// For the status feed only: day or run spend is at its cap. It gates nothing: a refused call is recorded by
+/// the policy (or label pass) that made it.
 pub fn cap_hit(conn: &Connection, settings: &Settings, now: i64) -> rusqlite::Result<bool> {
     Ok(spend_today(conn, now)? >= settings.daily_usd_cap
-        || spend_run(conn, now)? >= settings.run_usd_cap
-        || kv_i64(conn, KV_CAP_HIT_DAY)? == Some(now.div_euclid(DAY_S)))
+        || spend_run(conn, now)? >= settings.run_usd_cap)
 }
 
-fn mark_cap_hit_today(conn: &Connection, now: i64) -> rusqlite::Result<()> {
-    kv_set(conn, KV_CAP_HIT_DAY, &now.div_euclid(DAY_S).to_string())
+/// A new P3 search review may start: day spend and run spend are both under 80 % of their caps.
+pub fn search_allowed(conn: &Connection, settings: &Settings, now: i64) -> rusqlite::Result<bool> {
+    Ok(
+        spend_today(conn, now)? < SEARCH_PRESSURE * settings.daily_usd_cap
+            && spend_run(conn, now)? < SEARCH_PRESSURE * settings.run_usd_cap,
+    )
 }
 
-/// `reset-cap` (spec section 10 manual reset): clear today's cap-hit mark so investigations resume, with an
-/// event row. Spend at or over a cap still counts as hit: this only lifts the mark set when the governor
-/// refused a call.
-pub fn reset_cap(conn: &Connection, log: &EventLog, now: i64) -> Result<()> {
-    db::with_tx(conn, |tx| {
-        tx.execute("DELETE FROM kv WHERE key = ?1", [KV_CAP_HIT_DAY])?;
-        tx.execute(
-            "INSERT INTO events (ts, kind, payload) VALUES (?1, 'cap_reset', '{}')",
-            [now],
-        )?;
-        Ok(())
-    })?;
-    log.log("cap_reset", None, json!({}));
-    Ok(())
+/// The label-call estimate (USD) used as "the smallest label-call estimate" by [`run_cap_hit`]. The governor's
+/// actual reservation for a pass is about $0.012 (passes 1-2: ~20K input tokens with the tool allowance at Haiku
+/// rates, 800 output tokens, one $0.01 search) to $0.025 (pass 3, two searches); 0.05 rounds that up with room for
+/// a long prompt, so the passes stop slightly before the last cent rather than cycle through `cap_deferred`.
+pub const MIN_LABEL_ESTIMATE_USD: f64 = 0.05;
+
+/// The run cap is spent for label passes: run spend plus the smallest label-call estimate
+/// ([`MIN_LABEL_ESTIMATE_USD`]) passes the cap, so no pass could be admitted by the governor any more. Due passes
+/// are then expired as `run_cap` instead of cycling through `cap_deferred`.
+pub fn run_cap_hit(conn: &Connection, settings: &Settings, now: i64) -> rusqlite::Result<bool> {
+    Ok(spend_run(conn, now)? + MIN_LABEL_ESTIMATE_USD > settings.run_usd_cap)
 }
 
-/// Every queued candidate becomes `cap_skipped` (reason `cap_hit`), each with a `candidate_state` event.
-/// Returns how many.
-pub fn expire_queued_cap_skipped(conn: &Connection, log: &EventLog, now: i64) -> Result<usize> {
-    let ids: Vec<i64> = db::with_tx(conn, |tx| {
-        let ids: Vec<i64> = tx
-            .prepare("SELECT id FROM candidates WHERE status = 'queued' ORDER BY id")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for &id in &ids {
-            tx.execute(
-                "UPDATE candidates SET status = 'cap_skipped', reason = 'cap_hit', updated_ts = ?2 WHERE id = ?1",
-                params![id, now],
-            )?;
-            tx.execute(
-                "INSERT INTO events (ts, kind, candidate_id, payload) VALUES (?1, 'candidate_state', ?2, ?3)",
-                params![now, id, cap_payload().to_string()],
-            )?;
-        }
-        Ok(ids)
-    })?;
-    for &id in &ids {
-        log.log("candidate_state", Some(id), cap_payload());
-    }
-    Ok(ids.len())
-}
-
-fn cap_payload() -> serde_json::Value {
-    json!({"from": "queued", "to": "cap_skipped", "reason": "cap_hit"})
-}
-
-/// The candidate the investigator should take now: `None` unless the run is active, not paused and under
-/// the LLM caps; else [`candidates::next_queued`].
+/// The candidate the investigator should take now: `None` unless the run is active and not paused; else
+/// [`candidates::next_queued`]. The LLM caps do not stop it (each policy whose call the governor refuses
+/// records `cap_skipped:<scope>` for itself, and P1 spends nothing).
 pub fn next_investigation(conn: &Connection, settings: &Settings, now: i64) -> Result<Option<i64>> {
-    if !matches!(phase(conn, now)?, Phase::Active { .. })
-        || is_paused(conn, &settings.data_dir)?
-        || cap_hit(conn, settings, now)?
-    {
+    if !matches!(phase(conn, now)?, Phase::Active { .. }) || is_paused(conn, &settings.data_dir)? {
         return Ok(None);
     }
     Ok(candidates::next_queued(conn, now)?)
@@ -455,14 +444,18 @@ fn bootstrap_ci(clusters: &[(&str, f64, f64)]) -> (f64, f64) {
     (at(0.025), at(0.975))
 }
 
-/// Settled trades with `settled_ts < until`, oldest first.
-pub fn settled_trades(conn: &Connection, until: i64) -> rusqlite::Result<Vec<SettledTrade>> {
+/// Settled trades with `settled_ts < until`, oldest first; only `policy`'s when given, else every policy's.
+pub fn settled_trades(
+    conn: &Connection,
+    policy: Option<Policy>,
+    until: i64,
+) -> rusqlite::Result<Vec<SettledTrade>> {
     let mut stmt = conn.prepare(
         "SELECT p.event_ticker, p.contracts, s.pnl_c, s.result NOT IN ('yes', 'no') FROM settlements s
          JOIN paper_trades p ON p.id = s.trade_id
-         WHERE s.settled_ts < ?1 ORDER BY s.settled_ts, s.id",
+         WHERE s.settled_ts < ?1 AND (?2 IS NULL OR p.policy = ?2) ORDER BY s.settled_ts, s.id",
     )?;
-    let rows = stmt.query_map([until], |r| {
+    let rows = stmt.query_map(params![until, policy.map(Policy::as_str)], |r| {
         Ok(SettledTrade {
             event_ticker: r.get(0)?,
             contracts: r.get(1)?,
@@ -473,11 +466,20 @@ pub fn settled_trades(conn: &Connection, until: i64) -> rusqlite::Result<Vec<Set
     rows.collect()
 }
 
-/// The verdict on everything settled so far; final (not provisional) once the run is [`Phase::Finished`].
-pub fn load_verdict(conn: &Connection, now: i64) -> rusqlite::Result<Verdict> {
-    let mut v = verdict(&settled_trades(conn, i64::MAX)?);
+/// The verdict on everything `policy` has settled so far; final (not provisional) once the run is
+/// [`Phase::Finished`].
+pub fn load_verdict(conn: &Connection, policy: Policy, now: i64) -> rusqlite::Result<Verdict> {
+    let mut v = verdict(&settled_trades(conn, Some(policy), i64::MAX)?);
     v.provisional = phase(conn, now)? != Phase::Finished;
     Ok(v)
+}
+
+/// [`load_verdict`] for every policy.
+pub fn load_verdicts(conn: &Connection, now: i64) -> rusqlite::Result<BTreeMap<Policy, Verdict>> {
+    Policy::ALL
+        .into_iter()
+        .map(|p| Ok((p, load_verdict(conn, p, now)?)))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -555,23 +557,37 @@ pub fn score_all(
     minute_ts: i64,
     threshold: f64,
     daily_cap: u32,
+    rules: &UniverseRules,
 ) -> Result<ScoreReport> {
-    let markets: Vec<(String, String)> = conn
-        .prepare("SELECT ticker, event_ticker FROM markets WHERE active = 1 ORDER BY ticker")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    type Row = (String, String, Option<String>, Option<String>);
+    let markets: Vec<Row> = conn
+        .prepare(
+            "SELECT ticker, event_ticker, series_ticker, category FROM markets WHERE active = 1 ORDER BY ticker",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut rep = ScoreReport {
         markets: markets.len(),
         ..Default::default()
     };
-    for (ticker, event) in &markets {
+    for (ticker, event, series, category) in &markets {
+        let tag =
+            crate::universe::tag_for(rules, series.as_deref().unwrap_or(""), category.as_deref());
         let result = score::load_bars(conn, ticker, minute_ts)
             .map_err(anyhow::Error::from)
             .and_then(|bars| match score::score_market(&bars, minute_ts) {
-                Some(s) => candidates::on_score(
-                    conn, log, ticker, event, &s, minute_ts, threshold, daily_cap,
-                )
-                .map(Some),
+                Some(s) => {
+                    // Only scores that get stored need the trades query.
+                    let flow = if s.total >= candidates::STORE_MIN {
+                        features::order_flow(conn, ticker, s.move_start_ts, minute_ts)?
+                    } else {
+                        OrderFlow::default()
+                    };
+                    candidates::on_score(
+                        conn, log, ticker, event, tag, &s, &flow, minute_ts, threshold, daily_cap,
+                    )
+                    .map(Some)
+                }
                 None => Ok(None),
             });
         match result {
@@ -614,6 +630,7 @@ async fn sleep_until_ts(ts: i64) {
 }
 
 /// One watcher tick and scoring pass for `minute_ts`. Errors are recorded, never returned.
+#[allow(clippy::too_many_arguments)]
 async fn minute_work(
     http: &Http,
     conn: &Connection,
@@ -622,6 +639,7 @@ async fn minute_work(
     phase: Phase,
     minute_ts: i64,
     now_fn: &dyn Fn() -> i64,
+    rules: &UniverseRules,
 ) {
     match watcher::tick(http, conn, log, minute_ts).await {
         Ok(_) => heartbeat(conn, "watcher", now_fn()),
@@ -637,6 +655,7 @@ async fn minute_work(
         minute_ts,
         threshold,
         settings.max_candidates_per_day,
+        rules,
     ) {
         Ok(rep) => {
             if rep.errors == 0 || rep.scored > 0 {
@@ -657,6 +676,7 @@ async fn minute_work(
 /// Everything the minute task does at `minute_ts` except the status write. `last_settle` is the time of the
 /// last settlement pass and `now_fn` the clock. A database error (e.g. reading the phase) is returned; the loop records it and
 /// tries again at the next minute.
+#[allow(clippy::too_many_arguments)]
 pub async fn minute_step(
     http: &Http,
     conn: &Connection,
@@ -665,10 +685,11 @@ pub async fn minute_step(
     minute_ts: i64,
     last_settle: &mut i64,
     now_fn: &dyn Fn() -> i64,
+    rules: &UniverseRules,
 ) -> Result<()> {
     let phase = phase(conn, now_fn())?;
     if phase.watching() {
-        minute_work(http, conn, log, settings, phase, minute_ts, now_fn).await;
+        minute_work(http, conn, log, settings, phase, minute_ts, now_fn, rules).await;
     }
     // Queued candidates time out in every phase, so none stays queued after the run window.
     if let Err(e) = candidates::expire_old(conn, log, now_fn()) {
@@ -686,6 +707,7 @@ async fn minute_loop(
     conn: Connection,
     log: Rc<EventLog>,
     settings: Settings,
+    rules: UniverseRules,
 ) -> Result<()> {
     let mut last_settle = 0;
     let mut minute_ts = minute_floor(now_ts()) + 60;
@@ -699,6 +721,7 @@ async fn minute_loop(
             minute_ts,
             &mut last_settle,
             &now_ts,
+            &rules,
         )
         .await
         {
@@ -733,30 +756,25 @@ pub enum InvestigatorStep {
     Worked,
 }
 
-/// One investigator step: when the run is active and the LLM cap is hit, expire the queue as
-/// `cap_skipped`; otherwise investigate the next candidate, if any. A `run_one` error (the candidate's state
-/// could not be written) is recorded and the candidate is recovered (`failed`, reason `restart`) rather than
-/// left `investigating`. Other database errors are returned for the loop to record and retry.
+/// One investigator step: investigate the next candidate, if any, with P3's search review allowed only while
+/// spend is under 80 % of both caps (`deps.search_allowed` is set from [`search_allowed`] here, before the
+/// run). A `run_one` error (the candidate's state could not be written) is recorded and the candidate is
+/// recovered (`failed`, reason `restart`) rather than left `investigating`. Other database errors are
+/// returned for the loop to record and retry.
 pub async fn investigator_step(
     deps: &Deps<'_>,
     now_fn: &dyn Fn() -> i64,
 ) -> Result<InvestigatorStep> {
     let (conn, log, settings) = (deps.conn, deps.log, deps.settings);
-    let now = now_fn();
-    if matches!(phase(conn, now)?, Phase::Active { .. }) && cap_hit(conn, settings, now)? {
-        let n = expire_queued_cap_skipped(conn, log, now)?;
-        if n > 0 {
-            log.log("cap_skipped_queue", None, json!({"expired": n}));
-        }
-    }
-    let Some(id) = next_investigation(conn, settings, now)? else {
+    let Some(id) = next_investigation(conn, settings, now_fn())? else {
         return Ok(InvestigatorStep::Idle);
     };
+    let deps = Deps {
+        search_allowed: search_allowed(conn, settings, now_fn())?,
+        ..*deps
+    };
+    let deps = &deps;
     match investigate::run_one(deps, id, now_fn).await {
-        Ok(FinalStatus::CapSkipped) => {
-            mark_cap_hit_today(conn, now_fn())?;
-            expire_queued_cap_skipped(conn, log, now_fn())?;
-        }
         Ok(_) => {}
         Err(e) => {
             record_error(
@@ -787,6 +805,8 @@ async fn investigator_loop(
         news: &news,
         kalshi_base: kalshi::DEFAULT_BASE,
         anthropic_base: llm::ANTHROPIC_BASE,
+        // `investigator_step` sets this from the 80 % search-pressure rule before each candidate.
+        search_allowed: true,
     };
     loop {
         match investigator_step(&deps, &now_ts).await {
@@ -797,6 +817,67 @@ async fn investigator_loop(
                 tokio::time::sleep(INVESTIGATOR_IDLE).await;
             }
         }
+    }
+}
+
+/// One labelling step: `None` when skipped (paused, or the run is not started or already finished), else
+/// [`labels::run_due`] with the spend rules read now. The `labeller` heartbeat and the log line are the
+/// caller's. A database error is returned for the loop to record and retry.
+pub async fn labeller_step(
+    deps: &Deps<'_>,
+    now_fn: &dyn Fn() -> i64,
+) -> Result<Option<labels::LabelPass>> {
+    let (conn, settings) = (deps.conn, deps.settings);
+    let now = now_fn();
+    if is_paused(conn, &settings.data_dir)?
+        || matches!(phase(conn, now)?, Phase::NotStarted | Phase::Finished)
+    {
+        return Ok(None);
+    }
+    let pass = labels::run_due(
+        deps,
+        now,
+        search_allowed(conn, settings, now)?,
+        run_cap_hit(conn, settings, now)?,
+    )
+    .await?;
+    Ok(Some(pass))
+}
+
+async fn labeller_loop(
+    http: Rc<Http>,
+    conn: Connection,
+    log: Rc<EventLog>,
+    settings: Settings,
+) -> Result<()> {
+    let news = NewsEndpoints::default();
+    let deps = Deps {
+        http: &http,
+        conn: &conn,
+        log: &log,
+        settings: &settings,
+        news: &news,
+        kalshi_base: kalshi::DEFAULT_BASE,
+        anthropic_base: llm::ANTHROPIC_BASE,
+        search_allowed: true,
+    };
+    loop {
+        match labeller_step(&deps, &now_ts).await {
+            Ok(Some(pass)) => {
+                heartbeat(&conn, "labeller", now_ts());
+                if pass != labels::LabelPass::default() {
+                    log.log(
+                        "label_pass_batch",
+                        None,
+                        json!({"done": pass.done, "deferred": pass.deferred,
+                               "errors": pass.errors, "expired": pass.expired}),
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(e) => record_loop_error(&conn, &log, "labeller", &e, now_ts()),
+        }
+        tokio::time::sleep(LABELLER_EVERY).await;
     }
 }
 
@@ -827,10 +908,19 @@ async fn refresh_universe(
     }
 }
 
+/// One database backup (`db::backup`), logged as `backup` with the path, or recorded as an error. Never fails.
+fn run_backup(conn: &Connection, log: &EventLog, data_dir: &Path) {
+    match db::backup(conn, data_dir, now_ts()) {
+        Ok(path) => log.log("backup", None, json!({"path": path.display().to_string()})),
+        Err(e) => record_error(conn, log, "backup", &format!("{e:#}"), now_ts()),
+    }
+}
+
 async fn daily_loop(
     http: Rc<Http>,
     conn: Connection,
     log: Rc<EventLog>,
+    data_dir: PathBuf,
     rules: UniverseRules,
     first_ok: bool,
 ) -> Result<()> {
@@ -839,8 +929,16 @@ async fn daily_loop(
     } else {
         now_ts() + UNIVERSE_RETRY_S
     };
+    // UTC date of the last backup: a retry of a failed refresh later the same day does not back up again.
+    let mut backed_up = String::new();
     loop {
         sleep_until_ts(due).await;
+        // Right before the refresh, so the file holds the previous day's whole state; in every phase, so the
+        // settled trades and labels that arrive after the run window are kept too.
+        if backed_up != utc_date(now_ts()) {
+            run_backup(&conn, &log, &data_dir);
+            backed_up = utc_date(now_ts());
+        }
         let watching = match phase(&conn, now_ts()) {
             Ok(p) => p.watching(),
             Err(e) => {
@@ -909,6 +1007,7 @@ pub async fn serve(settings: Settings, rules: UniverseRules) -> Result<()> {
                 conn,
                 log.clone(),
                 settings.clone(),
+                rules.clone(),
             ));
             let investigator = tokio::task::spawn_local(investigator_loop(
                 http.clone(),
@@ -916,11 +1015,24 @@ pub async fn serve(settings: Settings, rules: UniverseRules) -> Result<()> {
                 log.clone(),
                 settings.clone(),
             ));
-            let daily =
-                tokio::task::spawn_local(daily_loop(http, open()?, log.clone(), rules, first_ok));
+            let labeller = tokio::task::spawn_local(labeller_loop(
+                http.clone(),
+                open()?,
+                log.clone(),
+                settings.clone(),
+            ));
+            let daily = tokio::task::spawn_local(daily_loop(
+                http,
+                open()?,
+                log.clone(),
+                data,
+                rules,
+                first_ok,
+            ));
             let (name, res) = tokio::select! {
                 r = minute => ("minute", r),
                 r = investigator => ("investigator", r),
+                r = labeller => ("labeller", r),
                 r = daily => ("daily", r),
             };
             let err = match res {

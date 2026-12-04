@@ -3,7 +3,7 @@ use std::io::Read;
 use informed_pit::db;
 use informed_pit::eventlog::EventLog;
 
-const TABLES: [&str; 20] = [
+const TABLES: [&str; 22] = [
     "universe_runs",
     "markets",
     "snapshots",
@@ -24,6 +24,8 @@ const TABLES: [&str; 20] = [
     "errors",
     "events",
     "kv",
+    "policy_decisions",
+    "labels",
 ];
 
 fn table_names(conn: &rusqlite::Connection) -> Vec<String> {
@@ -170,7 +172,7 @@ fn with_tx_rolls_back_on_error() {
     });
     assert!(res.is_err());
     let n: i64 = conn
-        .query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM kv WHERE key = 'a'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
 
@@ -182,7 +184,7 @@ fn with_tx_rolls_back_on_error() {
     .unwrap();
     assert_eq!(got, 42);
     let n: i64 = conn
-        .query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM kv WHERE key = 'a'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 1);
 }
@@ -198,21 +200,20 @@ fn candidate_status_check_rejects_unknown_values() {
             [status],
         )
     };
-    for ok in [
-        "queued",
-        "investigating",
-        "explained",
-        "unexplained",
-        "bought",
-        "no_buy",
-        "stale",
-        "failed",
-        "cap_skipped",
-    ] {
+    for ok in ["queued", "investigating", "decided", "stale", "failed"] {
         conn.execute("DELETE FROM candidates", []).unwrap();
         ins(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
     }
     assert!(ins("bogus").is_err());
+    for retired in [
+        "explained",
+        "unexplained",
+        "bought",
+        "no_buy",
+        "cap_skipped",
+    ] {
+        assert!(ins(retired).is_err(), "{retired} must be rejected");
+    }
 }
 
 #[test]
@@ -264,4 +265,126 @@ fn store_raw_roundtrip() {
     assert_eq!(out, body);
     // two stores never collide
     assert_ne!(rel, log.store_raw("rss/google news?", &body));
+}
+
+#[test]
+fn v14_schema_has_policy_tables_and_generation_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = db::open(&dir.path().join("pit.db")).unwrap();
+    let tables = table_names(&conn);
+    for t in ["policy_decisions", "labels"] {
+        assert!(tables.contains(&t.to_string()), "missing table {t}");
+    }
+    let has_column = |table: &str, col: &str| -> bool {
+        let mut stmt = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        names.iter().any(|n| n == col)
+    };
+    assert!(has_column("paper_trades", "policy"));
+    assert!(has_column("candidates", "series_tag"));
+    assert!(has_column("candidates", "features_json"));
+    assert!(has_column("sonnet_reviews", "kind"));
+    assert!(has_column("llm_calls", "search_count"));
+    assert!(has_column("llm_calls", "resume_index"));
+    assert!(has_column("labels", "timing_model"));
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 16);
+    let generation: String = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key = 'schema_generation'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(generation, "2");
+    let idx: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'paper_trades_one_open_per_event'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx, 0);
+}
+
+#[test]
+fn refuses_a_run_1_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pit.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE candidates (id INTEGER PRIMARY KEY, event_ticker TEXT);
+             INSERT INTO candidates(event_ticker) VALUES ('EV');
+             PRAGMA user_version = 13;",
+        )
+        .unwrap();
+    }
+    let err = db::open(&path).unwrap_err();
+    assert!(err.to_string().contains("run-1 database"), "{err}");
+}
+
+#[test]
+fn backup_writes_file_and_keeps_seven() {
+    // 2026-11-18 14:00 UTC.
+    const NOW: i64 = 1_795_010_400;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = db::open(&dir.path().join("pit.db")).unwrap();
+    conn.execute("INSERT INTO kv (key, value) VALUES ('probe', 'kept')", [])
+        .unwrap();
+    let backups = dir.path().join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    for day in 10..=17 {
+        std::fs::write(backups.join(format!("pit-2026-11-{day}.db")), b"old").unwrap();
+    }
+    std::fs::write(backups.join("notes.txt"), b"not a backup").unwrap();
+
+    let path = db::backup(&conn, dir.path(), NOW).unwrap();
+    assert_eq!(path, backups.join("pit-2026-11-18.db"));
+    let copy = db::open(&path).unwrap();
+    let probe: String = copy
+        .query_row("SELECT value FROM kv WHERE key = 'probe'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(probe, "kept", "a consistent copy of the live database");
+    drop(copy);
+
+    let names = |dir: &std::path::Path| {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("pit-") && n.ends_with(".db"))
+            .collect();
+        v.sort();
+        v
+    };
+    let kept = names(&backups);
+    assert_eq!(kept.len(), 7);
+    let all = std::fs::read_dir(&backups).unwrap().count();
+    assert_eq!(
+        all, 8,
+        "seven backups and notes.txt: no -wal/-shm/.tmp left"
+    );
+    assert_eq!(kept[0], "pit-2026-11-12.db", "the oldest two went");
+    assert_eq!(kept[6], "pit-2026-11-18.db", "the newest stays");
+    assert!(backups.join("notes.txt").exists(), "other files untouched");
+
+    // The same day again overwrites that day's file.
+    conn.execute("UPDATE kv SET value = 'again' WHERE key = 'probe'", [])
+        .unwrap();
+    let again = db::backup(&conn, dir.path(), NOW + 60).unwrap();
+    assert_eq!(again, path);
+    assert_eq!(names(&backups).len(), 7);
+    let copy = db::open(&again).unwrap();
+    let probe: String = copy
+        .query_row("SELECT value FROM kv WHERE key = 'probe'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(probe, "again");
 }
