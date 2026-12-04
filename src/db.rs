@@ -4,9 +4,11 @@
 //! can be sub-cent). The schema version lives in `PRAGMA user_version`: `MIGRATIONS[i]` brings the database
 //! from version `i` to `i + 1`. Later tasks append a new entry; never edit an applied one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::Context;
+use rusqlite::backup::Backup;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 /// Allowed values of `candidates.status`.
@@ -574,6 +576,47 @@ fn has_run_1_candidates(tx: &Transaction<'_>) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     tx.query_row("SELECT EXISTS(SELECT 1 FROM candidates)", [], |r| r.get(0))
+}
+
+/// Backups kept by [`backup`] (the newest, by file name).
+pub const BACKUPS_KEPT: usize = 7;
+
+/// Copy the live database into `<dir>/backups/pit-YYYY-MM-DD.db` (UTC date of `now`; the day's file is
+/// replaced) with SQLite's online backup, then delete all but the [`BACKUPS_KEPT`] newest `pit-*.db` files
+/// there. The copy is written under a temporary name and renamed, so a failed backup never damages the
+/// day's earlier file. Returns the new file's path.
+pub fn backup(conn: &Connection, dir: &Path, now: i64) -> anyhow::Result<PathBuf> {
+    let backups = dir.join("backups");
+    std::fs::create_dir_all(&backups).with_context(|| format!("create {}", backups.display()))?;
+    let date = chrono::DateTime::from_timestamp(now, 0)
+        .context("backup time out of range")?
+        .format("%Y-%m-%d");
+    let target = backups.join(format!("pit-{date}.db"));
+    let tmp = backups.join(format!("pit-{date}.db.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let mut dest = Connection::open(&tmp).with_context(|| format!("open {}", tmp.display()))?;
+        let copy = Backup::new(conn, &mut dest)?;
+        copy.run_to_completion(256, Duration::from_millis(5), None)?;
+        drop(copy);
+        // The copy inherits WAL mode; make it one self-contained file (no -wal/-shm beside it).
+        dest.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+    }
+    std::fs::rename(&tmp, &target)
+        .with_context(|| format!("rename {} to {}", tmp.display(), target.display()))?;
+
+    let mut names: Vec<String> = std::fs::read_dir(&backups)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("pit-") && n.ends_with(".db"))
+        .collect();
+    names.sort();
+    let excess = names.len().saturating_sub(BACKUPS_KEPT);
+    for name in &names[..excess] {
+        std::fs::remove_file(backups.join(name))
+            .with_context(|| format!("remove old backup {name}"))?;
+    }
+    Ok(target)
 }
 
 /// Run `f` inside one write transaction. Commits on `Ok`; on `Err` (or panic) the transaction is rolled back.

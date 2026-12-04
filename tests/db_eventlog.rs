@@ -330,3 +330,60 @@ fn refuses_a_run_1_database() {
     let err = db::open(&path).unwrap_err();
     assert!(err.to_string().contains("run-1 database"), "{err}");
 }
+
+#[test]
+fn backup_writes_file_and_keeps_seven() {
+    // 2026-11-18 14:00 UTC.
+    const NOW: i64 = 1_795_010_400;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = db::open(&dir.path().join("pit.db")).unwrap();
+    conn.execute("INSERT INTO kv (key, value) VALUES ('probe', 'kept')", [])
+        .unwrap();
+    let backups = dir.path().join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    for day in 10..=17 {
+        std::fs::write(backups.join(format!("pit-2026-11-{day}.db")), b"old").unwrap();
+    }
+    std::fs::write(backups.join("notes.txt"), b"not a backup").unwrap();
+
+    let path = db::backup(&conn, dir.path(), NOW).unwrap();
+    assert_eq!(path, backups.join("pit-2026-11-18.db"));
+    let copy = db::open(&path).unwrap();
+    let probe: String = copy
+        .query_row("SELECT value FROM kv WHERE key = 'probe'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(probe, "kept", "a consistent copy of the live database");
+    drop(copy);
+
+    let names = |dir: &std::path::Path| {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("pit-") && n.ends_with(".db"))
+            .collect();
+        v.sort();
+        v
+    };
+    let kept = names(&backups);
+    assert_eq!(kept.len(), 7);
+    let all = std::fs::read_dir(&backups).unwrap().count();
+    assert_eq!(
+        all, 8,
+        "seven backups and notes.txt: no -wal/-shm/.tmp left"
+    );
+    assert_eq!(kept[0], "pit-2026-11-12.db", "the oldest two went");
+    assert_eq!(kept[6], "pit-2026-11-18.db", "the newest stays");
+    assert!(backups.join("notes.txt").exists(), "other files untouched");
+
+    // The same day again overwrites that day's file.
+    conn.execute("UPDATE kv SET value = 'again' WHERE key = 'probe'", [])
+        .unwrap();
+    let again = db::backup(&conn, dir.path(), NOW + 60).unwrap();
+    assert_eq!(again, path);
+    assert_eq!(names(&backups).len(), 7);
+    let copy = db::open(&again).unwrap();
+    let probe: String = copy
+        .query_row("SELECT value FROM kv WHERE key = 'probe'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(probe, "again");
+}

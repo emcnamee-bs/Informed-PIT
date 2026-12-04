@@ -729,6 +729,56 @@ async fn restart_marks_investigating_failed() {
 }
 
 #[tokio::test]
+async fn recover_on_boot_writes_policy_rows() {
+    let fx = fx().await;
+    fx.conn
+        .execute(
+            "UPDATE candidates SET status = 'investigating' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    // P0 had already decided before the restart: its row stays as it is.
+    fx.conn
+        .execute(
+            "INSERT INTO policy_decisions (candidate_id, policy, ts, decision, reason)
+             VALUES (1, 'P0', ?1, 'no_buy', 'hold')",
+            [NOW],
+        )
+        .unwrap();
+
+    assert_eq!(recover_on_boot(&fx.conn, &fx.log).unwrap(), 1);
+    let rows: Vec<(String, String, String, String)> = fx
+        .conn
+        .prepare(
+            "SELECT policy, decision, reason, COALESCE(detail_json, 'null')
+             FROM policy_decisions ORDER BY policy",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let policies: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(policies, ["P0", "P1", "P2", "P3"], "one row per policy");
+    assert_eq!(rows[0].2, "hold", "the earlier decision is untouched");
+    for row in &rows[1..] {
+        assert_eq!((row.1.as_str(), row.2.as_str()), ("no_buy", "error"));
+        let detail: Value = serde_json::from_str(&row.3).unwrap();
+        assert_eq!(detail, json!({"reason": "restart"}));
+    }
+    assert_eq!(
+        count(
+            &fx.conn,
+            "SELECT COUNT(*) FROM events WHERE kind = 'policy_decision'"
+        ),
+        3
+    );
+    assert_eq!(status(&fx.conn), ("failed".into(), Some("restart".into())));
+    assert_eq!(recover_on_boot(&fx.conn, &fx.log).unwrap(), 0);
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM policy_decisions"), 4);
+}
+
+#[tokio::test]
 async fn transient_error_requeues_with_backoff_then_fails() {
     let fx = fx().await;
     Mock::given(method("GET"))

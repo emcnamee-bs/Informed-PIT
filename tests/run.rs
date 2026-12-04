@@ -585,35 +585,111 @@ fn no_investigation_outside_active_run() {
 }
 
 #[test]
-#[ignore = "run-1 cap_skipped status; removed in Task 10"]
-fn cap_hit_expires_queue_as_cap_skipped() {
+fn search_allowed_false_at_80_percent() {
+    let f = started();
+    let c = &f.conn;
+    let now = START + 3600;
+    assert_eq!(f.settings.daily_usd_cap, 5.0);
+    assert_eq!(f.settings.run_usd_cap, 100.0);
+    llm_spend(c, 3.99, now - 100);
+    assert!(run::search_allowed(c, &f.settings, now).unwrap());
+    llm_spend(c, 0.02, now - 50);
+    assert!(
+        !run::search_allowed(c, &f.settings, now).unwrap(),
+        "day spend over 4.00 of 5.00"
+    );
+    // The next UTC day the daily figure starts again.
+    assert!(run::search_allowed(c, &f.settings, now + DAY).unwrap());
+    // The run cap binds at 80 % as well (spend so far: 4.01 + 76.50).
+    llm_spend(c, 76.5, START + 60);
+    assert!(!run::search_allowed(c, &f.settings, now + 2 * DAY).unwrap());
+    assert!(!run::run_cap_hit(c, &f.settings, now + 2 * DAY).unwrap());
+    llm_spend(c, 20.0, START + 120);
+    assert!(run::run_cap_hit(c, &f.settings, now + 2 * DAY).unwrap());
+}
+
+#[test]
+fn cap_no_longer_blocks_next_investigation() {
     let f = started();
     let c = &f.conn;
     let now = START + 3600;
     candidate(c, 1, "EV1", "queued", now - 60);
-    candidate(c, 2, "EV2", "queued", now - 30);
     llm_spend(c, 5.0, now - 100);
+    // The feed still reports the cap; the investigator takes the candidate anyway (each policy's own
+    // refused call becomes `cap_skipped:<scope>`).
     assert!(run::cap_hit(c, &f.settings, now).unwrap());
-    assert_eq!(run::next_investigation(c, &f.settings, now).unwrap(), None);
-    assert_eq!(run::expire_queued_cap_skipped(c, &f.log, now).unwrap(), 2);
-    let n: i64 = c
-        .query_row(
-            "SELECT COUNT(*) FROM candidates WHERE status = 'cap_skipped' AND reason = 'cap_hit'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(n, 2);
-    let events: i64 = c
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE kind = 'candidate_state'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(events, 2);
-    // The next UTC day the daily cap no longer applies.
-    assert!(!run::cap_hit(c, &f.settings, now + DAY).unwrap());
+    assert_eq!(
+        run::next_investigation(c, &f.settings, now).unwrap(),
+        Some(1)
+    );
+    llm_spend(c, 100.0, now - 90);
+    assert_eq!(
+        run::next_investigation(c, &f.settings, now).unwrap(),
+        Some(1)
+    );
+}
+
+#[test]
+fn finished_waits_for_label_passes() {
+    let f = started();
+    let c = &f.conn;
+    let after = START + 30 * DAY + 10;
+    candidate(c, 1, "EV1", "decided", START + 100);
+    c.execute(
+        "INSERT INTO labels (candidate_id, pass, due_ts) VALUES (1, 1, ?1)",
+        [START + 3600],
+    )
+    .unwrap();
+    assert_eq!(run::phase(c, after).unwrap(), Phase::SettlementOnly);
+    for open in ["error", "cap_deferred"] {
+        c.execute("UPDATE labels SET status = ?1", [open]).unwrap();
+        assert_eq!(
+            run::phase(c, after).unwrap(),
+            Phase::SettlementOnly,
+            "{open}"
+        );
+    }
+    for closed in ["ok", "failed", "expired"] {
+        c.execute("UPDATE labels SET status = ?1", [closed])
+            .unwrap();
+        assert_eq!(run::phase(c, after).unwrap(), Phase::Finished, "{closed}");
+    }
+}
+
+#[tokio::test]
+async fn labeller_step_skips_when_paused() {
+    let f = started();
+    let c = &f.conn;
+    let h = http(f.dir.path());
+    let news = NewsEndpoints::default();
+    let deps = Deps {
+        http: &h,
+        conn: c,
+        log: &f.log,
+        settings: &f.settings,
+        news: &news,
+        kalshi_base: "http://127.0.0.1:9",
+        anthropic_base: "http://127.0.0.1:9",
+        search_allowed: true,
+    };
+    let now = START + 3600;
+    // Active and not paused: the pass runs (nothing is due, so nothing happens and nothing is called).
+    let pass = run::labeller_step(&deps, &|| now).await.unwrap();
+    assert_eq!(pass, Some(informed_pit::labels::LabelPass::default()));
+    run::set_paused(c, &f.log, f.dir.path(), true, now).unwrap();
+    assert_eq!(run::labeller_step(&deps, &|| now).await.unwrap(), None);
+    run::set_paused(c, &f.log, f.dir.path(), false, now).unwrap();
+    // Before the run starts and once it is finished there is nothing to label.
+    assert_eq!(
+        run::labeller_step(&deps, &|| START - 60).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        run::labeller_step(&deps, &|| START + 31 * DAY)
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -814,35 +890,6 @@ fn voids_excluded_from_verdict_and_win_rate() {
     assert_eq!(s["verdict"]["voids"], 1);
     assert_eq!(s["verdict"]["n"], 1);
     assert_eq!(s["series"]["days"][0]["win_rate_cum"], 1.0);
-}
-
-#[test]
-fn reset_cap_lets_investigations_resume() {
-    let f = started();
-    let c = &f.conn;
-    let now = START + 3600;
-    candidate(c, 1, "EV1", "queued", now - 60);
-    // The governor refused a call today (mark set), spend itself is under the cap.
-    run::kv_set(c, "cap_hit_day", &(now / DAY).to_string()).unwrap();
-    assert_eq!(status::build(c, &f.settings, now).unwrap()["cap_hit"], true);
-    assert_eq!(run::next_investigation(c, &f.settings, now).unwrap(), None);
-    run::reset_cap(c, &f.log, now).unwrap();
-    assert_eq!(
-        status::build(c, &f.settings, now).unwrap()["cap_hit"],
-        false
-    );
-    assert_eq!(
-        run::next_investigation(c, &f.settings, now).unwrap(),
-        Some(1)
-    );
-    let ev: i64 = c
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE kind = 'cap_reset'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(ev, 1);
 }
 
 #[tokio::test]

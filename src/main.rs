@@ -38,9 +38,9 @@ enum Command {
     Pause,
     /// Clear the kill switch (kv flag and PAUSE file).
     Resume,
-    /// Manual reset of the LLM cap mark (spec section 10): investigations resume today. Spend at or over a
-    /// cap still stops them.
-    ResetCap,
+    /// Copy the database to `<data dir>/backups/pit-YYYY-MM-DD.db` now (the service does this daily) and
+    /// print the path; the 7 newest copies are kept.
+    Backup,
     /// Print the status JSON (what status.json holds).
     Status,
     /// Print the whole trail of one candidate.
@@ -82,7 +82,7 @@ async fn main() -> Result<()> {
         Command::Status => status_cmd(),
         Command::Report { candidate_id, json } => report_cmd(candidate_id, json),
         Command::Verdict => verdict_cmd(),
-        Command::ResetCap => reset_cap_cmd(),
+        Command::Backup => backup_cmd(),
         Command::Universe { dry_run, rules } => universe_cmd(dry_run, &rules).await,
         Command::LlmSmoke => llm_smoke_cmd().await,
         Command::NewsSmoke { query } => news_smoke_cmd(&query).await,
@@ -143,7 +143,7 @@ fn pause_cmd(paused: bool) -> Result<()> {
     println!(
         "{}",
         if paused {
-            "paused: no new investigations (watching, scoring and settlement continue)"
+            "paused: no new investigations or label passes (watching, scoring and settlement continue)"
         } else {
             "resumed"
         }
@@ -151,19 +151,11 @@ fn pause_cmd(paused: bool) -> Result<()> {
     Ok(())
 }
 
-fn reset_cap_cmd() -> Result<()> {
+fn backup_cmd() -> Result<()> {
     let settings = config::Settings::from_env();
     let conn = open_db(&settings)?;
-    run::reset_cap(&conn, &EventLog::new(&settings.data_dir), now())?;
-    let still = run::cap_hit(&conn, &settings, now())?;
-    println!(
-        "cap mark cleared{}",
-        if still {
-            "; spend is still at or over a cap, so investigations stay off"
-        } else {
-            "; investigations resume"
-        }
-    );
+    let path = db::backup(&conn, &settings.data_dir, now())?;
+    println!("{}", path.display());
     Ok(())
 }
 

@@ -160,7 +160,10 @@ fn transition(
 }
 
 /// After a restart nothing is investigating any more: every `investigating` candidate becomes `failed` with
-/// reason `restart` (each with its event). Returns how many.
+/// reason `restart` (each with its event), and every policy of it that had not decided gets a `no_buy` /
+/// `error` row (detail `{"reason":"restart"}`), so each failed candidate still has one row per policy. The
+/// rows come first: a crash in between leaves the candidate `investigating` for the next boot to finish.
+/// Returns how many candidates.
 pub fn recover_on_boot(conn: &Connection, log: &EventLog) -> Result<usize> {
     let ids: Vec<i64> = conn
         .prepare("SELECT id FROM candidates WHERE status = 'investigating' ORDER BY id")?
@@ -168,6 +171,14 @@ pub fn recover_on_boot(conn: &Connection, log: &EventLog) -> Result<usize> {
         .collect::<rusqlite::Result<_>>()?;
     let now = chrono::Utc::now().timestamp();
     for &id in &ids {
+        let direction = load_candidate(conn, id)?.direction;
+        let done = decided_policies(conn, id)?;
+        for policy in Policy::ALL {
+            if !done.contains(policy.as_str()) {
+                let row = Row::new(policy).no_buy("error", json!({"reason": "restart"}));
+                record(conn, log, id, direction, row, now)?;
+            }
+        }
         transition(
             conn,
             log,
@@ -182,17 +193,6 @@ pub fn recover_on_boot(conn: &Connection, log: &EventLog) -> Result<usize> {
         )?;
     }
     Ok(ids.len())
-}
-
-/// The spend governor refused one of `candidate_id`'s reviews (`cap_skipped:day` or `cap_skipped:run`; search
-/// pressure does not count).
-pub fn governor_refused(conn: &Connection, candidate_id: i64) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM policy_decisions WHERE candidate_id = ?1
-             AND reason IN ('cap_skipped:day', 'cap_skipped:run'))",
-        [candidate_id],
-        |r| r.get(0),
-    )
 }
 
 // ---------------------------------------------------------------------------------------------------------
