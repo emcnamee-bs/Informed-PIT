@@ -232,9 +232,9 @@ pub async fn open_outcome(
     let id = conn
         .execute(
             "INSERT INTO paper_trades
-                 (candidate_id, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
+                 (candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
                   levels_json, book_raw_path, close_ts, opened_ts, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open')",
+             VALUES (?1, 'P0', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open')",
             params![
                 candidate_id,
                 market.event_ticker,

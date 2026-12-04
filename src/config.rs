@@ -62,8 +62,8 @@ impl Settings {
             anthropic_key: non_empty("ANTHROPIC_API_KEY"),
             newsapi_key: non_empty("NEWSAPI_AI_KEY"),
             score_threshold: num("PIT_SCORE_THRESHOLD", 80.0),
-            daily_usd_cap: num("PIT_DAILY_USD_CAP", 3.0),
-            run_usd_cap: num("PIT_RUN_USD_CAP", 60.0),
+            daily_usd_cap: num("PIT_DAILY_USD_CAP", 5.0),
+            run_usd_cap: num("PIT_RUN_USD_CAP", 100.0),
             max_candidates_per_day: non_empty("PIT_MAX_CANDIDATES_PER_DAY")
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(30),
@@ -90,8 +90,8 @@ mod tests {
         assert_eq!(s.data_dir, PathBuf::from("/home/x/informed-pit-data"));
         assert!(s.anthropic_key.is_none() && s.newsapi_key.is_none());
         assert_eq!(s.score_threshold, 80.0);
-        assert_eq!(s.daily_usd_cap, 3.0);
-        assert_eq!(s.run_usd_cap, 60.0);
+        assert_eq!(s.daily_usd_cap, 5.0);
+        assert_eq!(s.run_usd_cap, 100.0);
         assert_eq!(s.max_candidates_per_day, 30);
     }
 
@@ -108,8 +108,8 @@ mod tests {
         assert_eq!(s.data_dir, PathBuf::from("/d"));
         assert_eq!(s.anthropic_key.as_deref(), Some("sk-secret"));
         assert_eq!(s.score_threshold, 70.5);
-        assert_eq!(s.daily_usd_cap, 3.0);
-        assert_eq!(s.run_usd_cap, 60.0);
+        assert_eq!(s.daily_usd_cap, 5.0);
+        assert_eq!(s.run_usd_cap, 100.0);
         assert_eq!(s.max_candidates_per_day, 12);
     }
 

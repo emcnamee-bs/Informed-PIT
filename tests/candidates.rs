@@ -418,7 +418,7 @@ fn queued_expires_after_20min() {
     // Only queued candidates expire.
     c.execute(
         "INSERT INTO candidates (event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts)
-         VALUES ('X', 'yes', 0, 90, 'bought', ?1, ?1)",
+         VALUES ('X', 'yes', 0, 90, 'decided', ?1, ?1)",
         params![T0],
     )
     .unwrap();

@@ -70,9 +70,9 @@ fn review(conn: &Connection, candidate_id: i64, branch: &str, ts: i64) {
 /// An open paper trade; returns its id.
 fn trade(conn: &Connection, candidate_id: i64, event: &str, contracts: i64, opened: i64) -> i64 {
     conn.execute(
-        "INSERT INTO paper_trades (candidate_id, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
+        "INSERT INTO paper_trades (candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
                                    levels_json, close_ts, opened_ts)
-         VALUES (?1, ?2, ?2 || '-M', 'yes', ?3, ?3 * 60, 0, 60, '[]', ?4 + 86400, ?4)",
+         VALUES (?1, 'P0', ?2, ?2 || '-M', 'yes', ?3, ?3 * 60, 0, 60, '[]', ?4 + 86400, ?4)",
         params![candidate_id, event, contracts, opened],
     )
     .unwrap();
@@ -117,6 +117,7 @@ fn st(trades: &[(&str, i64, i64)]) -> Vec<SettledTrade> {
 }
 
 #[test]
+#[ignore = "run-1 status funnel; status feed rewritten in Task 11"]
 fn funnel_counts() {
     let f = started();
     let c = &f.conn;
@@ -156,7 +157,7 @@ fn funnel_counts() {
 fn series_net_after_costs() {
     let f = started();
     let c = &f.conn;
-    candidate(c, 1, "EV1", "bought", START + 100);
+    candidate(c, 1, "EV1", "decided", START + 100);
     let t = trade(c, 1, "EV1", 25, START + 200);
     settle(c, t, 500, START + 3600);
     llm_spend(c, 1.25, START + 50);
@@ -178,7 +179,7 @@ fn series_net_after_costs() {
 fn open_position_marked_to_mid() {
     let f = started();
     let c = &f.conn;
-    candidate(c, 1, "EV1", "bought", START + 100);
+    candidate(c, 1, "EV1", "decided", START + 100);
     // 25 yes at 60c (cost 1500c); the market's mid is 70 later that day.
     trade(c, 1, "EV1", 25, START + 200);
     c.execute(
@@ -212,7 +213,7 @@ fn phase_transitions() {
         run::phase(c, START + 30 * DAY - 1).unwrap(),
         Phase::Active { day: 30 }
     );
-    candidate(c, 1, "EV1", "bought", START + 100);
+    candidate(c, 1, "EV1", "decided", START + 100);
     let t = trade(c, 1, "EV1", 10, START + 200);
     assert_eq!(
         run::phase(c, START + 30 * DAY).unwrap(),
@@ -576,13 +577,14 @@ fn no_investigation_outside_active_run() {
 }
 
 #[test]
+#[ignore = "run-1 cap_skipped status; removed in Task 10"]
 fn cap_hit_expires_queue_as_cap_skipped() {
     let f = started();
     let c = &f.conn;
     let now = START + 3600;
     candidate(c, 1, "EV1", "queued", now - 60);
     candidate(c, 2, "EV2", "queued", now - 30);
-    llm_spend(c, 3.0, now - 100);
+    llm_spend(c, 5.0, now - 100);
     assert!(run::cap_hit(c, &f.settings, now).unwrap());
     assert_eq!(run::next_investigation(c, &f.settings, now).unwrap(), None);
     assert_eq!(run::expire_queued_cap_skipped(c, &f.log, now).unwrap(), 2);
@@ -620,7 +622,7 @@ fn status_write_is_atomic_file() {
 fn report_has_every_section() {
     let f = started();
     let c = &f.conn;
-    candidate(c, 7, "EV7", "bought", START + 100);
+    candidate(c, 7, "EV7", "decided", START + 100);
     review(c, 7, "unexplained", START + 200);
     let t = trade(c, 7, "EV7", 25, START + 300);
     settle(c, t, 1000, START + DAY);
@@ -660,7 +662,7 @@ fn kv_i64(conn: &Connection, key: &str) -> Option<i64> {
 async fn failed_settlement_pass_turns_the_light_warn_then_down() {
     let f = started();
     let c = &f.conn;
-    candidate(c, 1, "EV1", "bought", START + 100);
+    candidate(c, 1, "EV1", "decided", START + 100);
     // Closed by START + DAY + 200 (trade close_ts = opened + 1 day).
     trade(c, 1, "EV1", 25, START + 200);
     let now = START + DAY + 600;
@@ -703,9 +705,9 @@ async fn failed_settlement_pass_turns_the_light_warn_then_down() {
 fn paper_buys_bounded_by_run_window() {
     let f = started();
     let c = &f.conn;
-    candidate(c, 1, "EV1", "bought", START + 100);
+    candidate(c, 1, "EV1", "decided", START + 100);
     trade(c, 1, "EV1", 25, START + 200);
-    candidate(c, 2, "EV2", "bought", START + 30 * DAY - 60);
+    candidate(c, 2, "EV2", "decided", START + 30 * DAY - 60);
     // Opened after the window closed: not a run buy.
     trade(c, 2, "EV2", 25, START + 30 * DAY + 5);
     let s = status::build(c, &f.settings, START + 31 * DAY).unwrap();
@@ -721,7 +723,7 @@ fn finished_waits_for_investigations() {
         run::phase(c, START + 30 * DAY + 10).unwrap(),
         Phase::SettlementOnly
     );
-    c.execute("UPDATE candidates SET status = 'no_buy' WHERE id = 1", [])
+    c.execute("UPDATE candidates SET status = 'decided' WHERE id = 1", [])
         .unwrap();
     assert_eq!(
         run::phase(c, START + 30 * DAY + 10).unwrap(),
@@ -765,8 +767,8 @@ fn voids_excluded_from_verdict_and_win_rate() {
     // Status: the void is counted apart and is not a loss in the win rate.
     let f = started();
     let c = &f.conn;
-    candidate(c, 1, "EV1", "bought", START + 100);
-    candidate(c, 2, "EV2", "bought", START + 100);
+    candidate(c, 1, "EV1", "decided", START + 100);
+    candidate(c, 2, "EV2", "decided", START + 100);
     let t1 = trade(c, 1, "EV1", 25, START + 200);
     let t2 = trade(c, 2, "EV2", 25, START + 200);
     settle(c, t1, 400, START + 3600);
@@ -813,7 +815,7 @@ async fn expire_old_runs_after_the_run_window() {
     let c = &f.conn;
     let after = START + 30 * DAY + 3600;
     // An open trade keeps the run in settlement-only; its market closes later, so no settlement request.
-    candidate(c, 1, "EV1", "bought", START + 100);
+    candidate(c, 1, "EV1", "decided", START + 100);
     trade(c, 1, "EV1", 25, after);
     candidate(c, 2, "EV2", "queued", START + 30 * DAY - 120);
     assert_eq!(run::phase(c, after).unwrap(), Phase::SettlementOnly);

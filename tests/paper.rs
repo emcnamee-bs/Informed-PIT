@@ -94,7 +94,7 @@ async fn fx() -> Fx {
     for id in 1..=3 {
         conn.execute(
             "INSERT INTO candidates (id, event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts)
-             VALUES (?1, 'EV', 'yes', ?2, 90, 'unexplained', 0, 0)",
+             VALUES (?1, 'EV', 'yes', ?2, 90, 'decided', 0, 0)",
             [id, NOW],
         )
         .unwrap();

@@ -376,8 +376,8 @@ async fn day_cap_blocks_call_before_http() {
     )
     .await;
     let f = fx();
-    seed_spend(&f.conn, now(), 2.99);
-    // Sonnet reserve with max_tokens 2000 is about $0.02, which passes $3.
+    seed_spend(&f.conn, now(), 4.99);
+    // Sonnet reserve with max_tokens 2000 is about $0.02, which passes $5.
     let err = call(&llm(&f, &server), Model::Sonnet, 2_000)
         .await
         .unwrap_err();
@@ -397,7 +397,7 @@ async fn yesterdays_spend_does_not_count_against_the_day_cap() {
     .await;
     let f = fx();
     let today_start = now() - now().rem_euclid(86_400);
-    seed_spend(&f.conn, today_start - 1, 2.99);
+    seed_spend(&f.conn, today_start - 1, 4.99);
     call(&llm(&f, &server), Model::Haiku, 300).await.unwrap();
 }
 
@@ -411,7 +411,7 @@ async fn run_cap_counts_only_since_run_start() {
     .await;
     let f = fx();
     let t = now();
-    // $59.99 spent before the run started does not count; the same amount after it does.
+    // $99.99 spent before the run started does not count; the same amount after it does.
     // (The day cap is raised so only the run cap is in play.)
     let settings = Settings::from_lookup(|k| match k {
         "ANTHROPIC_API_KEY" => Some(KEY.to_string()),
@@ -419,7 +419,7 @@ async fn run_cap_counts_only_since_run_start() {
         _ => None,
     });
     let l = Llm::new(&f.http, &f.conn, &f.log, &settings, &server.uri());
-    seed_spend(&f.conn, t - 10_000, 59.99);
+    seed_spend(&f.conn, t - 10_000, 99.99);
     f.conn
         .execute(
             "INSERT INTO kv (key, value) VALUES ('run_start_ts', ?1)",
@@ -427,7 +427,7 @@ async fn run_cap_counts_only_since_run_start() {
         )
         .unwrap();
     call(&l, Model::Sonnet, 2_000).await.unwrap();
-    seed_spend(&f.conn, t - 1, 59.99);
+    seed_spend(&f.conn, t - 1, 99.99);
     let err = call(&l, Model::Sonnet, 2_000).await.unwrap_err();
     assert!(matches!(err, LlmError::CapHit { scope: "run" }), "{err:?}");
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
