@@ -5,7 +5,9 @@ use clap::{Parser, Subcommand};
 use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
 use informed_pit::kalshi::Client;
-use informed_pit::llm::{Llm, Model, ANTHROPIC_BASE};
+use informed_pit::llm::{
+    web_fetch_tool, web_search_tool, CallMeta, CallOpts, Llm, Model, ANTHROPIC_BASE,
+};
 use informed_pit::{analysis, config, db, report, run, status, universe};
 
 #[derive(Parser)]
@@ -72,10 +74,13 @@ enum Command {
         #[arg(long, default_value = "config/universe.toml")]
         rules: PathBuf,
     },
-    /// One tiny Haiku and one tiny Sonnet JSON call (needs ANTHROPIC_API_KEY; costs well under one cent).
+    /// Four live calls (needs ANTHROPIC_API_KEY): a tiny Haiku and a tiny Sonnet JSON call, then one Sonnet
+    /// and one Haiku call that each use the web search tool once (Sonnet also has web fetch). Prints per call
+    /// the model served, tokens, searches billed, cost and latency, and ends with the total searches billed
+    /// (expected 2) and the spend. Costs about 3 cents and counts against today's and the run's caps.
     LlmSmoke,
-    /// One live Bing News RSS search for QUERY (no key needed). Prints the hit count, the hits' ages and how
-    /// many links carry a publisher URL.
+    /// One live Bing News RSS search for QUERY (no key needed). Prints the hit count and the newest and
+    /// oldest hit age.
     NewsSmoke {
         /// Search text, used as the RSS `q` as given.
         query: String,
@@ -257,6 +262,7 @@ async fn llm_smoke_cmd() -> Result<()> {
         "required": ["answer"],
         "additionalProperties": false
     });
+    let mut searches = 0;
     for model in [Model::Haiku, Model::Sonnet] {
         let (value, meta) = llm
             .json_call(
@@ -270,23 +276,55 @@ async fn llm_smoke_cmd() -> Result<()> {
             )
             .await
             .with_context(|| format!("{} call", model.id()))?;
-        println!(
-            "{}: served by {}, {} in / {} out tokens, ${:.6}, {} ms -> {}",
-            model.id(),
-            meta.model_used,
-            meta.usage.input_tokens,
-            meta.usage.output_tokens,
-            meta.cost_usd,
-            meta.latency_ms,
-            value
-        );
+        searches += meta.search_count;
+        print_smoke_call("json", model, &meta, &value);
     }
+    // The two kinds of tool call the service makes, each shrunk to one search: a search review (Sonnet, search
+    // and fetch) and a label pass (Haiku, search only).
+    let system = "Reply with a JSON object only";
+    let user = "Search the web once for the current UTC date on a news site, then reply with \
+                {\"date\": \"<YYYY-MM-DD>\", \"source\": \"<url>\"} as the last text.";
+    let sonnet_opts = CallOpts {
+        tools: vec![web_search_tool(1), web_fetch_tool(1, 4_000)],
+        effort: Some("low"),
+        search_max_uses: 1,
+    };
+    let haiku_opts = CallOpts {
+        tools: vec![web_search_tool(1)],
+        effort: None,
+        search_max_uses: 1,
+    };
+    for (label, model, max_tokens, opts) in [
+        ("search+fetch", Model::Sonnet, 2_000, &sonnet_opts),
+        ("search", Model::Haiku, 800, &haiku_opts),
+    ] {
+        let (value, meta) = llm
+            .tool_json_call(model, "smoke", None, system, user, max_tokens, opts)
+            .await
+            .with_context(|| format!("{} {label} call", model.id()))?;
+        searches += meta.search_count;
+        print_smoke_call(label, model, &meta, &value);
+    }
+    println!("searches billed in total: {searches} (expected 2)");
     println!(
         "spend today ${:.6}, this run ${:.6}",
         informed_pit::llm::spend_today(&conn),
         informed_pit::llm::spend_run(&conn)
     );
     Ok(())
+}
+
+fn print_smoke_call(label: &str, model: Model, meta: &CallMeta, value: &serde_json::Value) {
+    println!(
+        "{label}: {} served by {}, {} in / {} out tokens, {} searches billed, ${:.6}, {} ms -> {value}",
+        model.id(),
+        meta.model_used,
+        meta.usage.input_tokens,
+        meta.usage.output_tokens,
+        meta.search_count,
+        meta.cost_usd,
+        meta.latency_ms,
+    );
 }
 
 async fn news_smoke_cmd(query: &str) -> Result<()> {
@@ -323,20 +361,6 @@ async fn news_smoke_cmd(query: &str) -> Result<()> {
             res.hits.len()
         );
     }
-    let n_resolved = res
-        .hits
-        .iter()
-        .filter(|h| {
-            reqwest::Url::parse(&h.link)
-                .ok()
-                .and_then(|u| informed_pit::news::bing_publisher_url(&u))
-                .is_some()
-        })
-        .count();
-    println!(
-        "{n_resolved} of {} links carry a publisher URL",
-        res.hits.len()
-    );
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

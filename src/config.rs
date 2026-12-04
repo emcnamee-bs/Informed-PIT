@@ -53,7 +53,7 @@ impl Settings {
                 .or_else(|| non_empty("USERPROFILE"))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            home.join("informed-pit-data")
+            home.join("informed-pit2-data")
         });
         Settings {
             data_dir,
@@ -84,7 +84,7 @@ mod tests {
     #[test]
     fn defaults() {
         let s = Settings::from_lookup(lookup(&[("HOME", "/home/x")]));
-        assert_eq!(s.data_dir, PathBuf::from("/home/x/informed-pit-data"));
+        assert_eq!(s.data_dir, PathBuf::from("/home/x/informed-pit2-data"));
         assert!(s.anthropic_key.is_none());
         assert_eq!(s.score_threshold, 80.0);
         assert_eq!(s.daily_usd_cap, 5.0);
