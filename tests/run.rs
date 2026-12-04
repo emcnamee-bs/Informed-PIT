@@ -378,7 +378,6 @@ fn status_has_all_keys() {
             "trades",
             "verdict",
             "spend",
-            "newsapi",
             "funnel",
             "series",
             "score_hist",
@@ -388,15 +387,7 @@ fn status_has_all_keys() {
     );
     assert_eq!(
         keys(&s["lights"]),
-        set(&[
-            "watcher",
-            "scorer",
-            "rss",
-            "newsapi",
-            "haiku",
-            "sonnet",
-            "settlement"
-        ])
+        set(&["watcher", "scorer", "rss", "haiku", "sonnet", "settlement"])
     );
     assert_eq!(
         keys(&s["today"]),
@@ -435,10 +426,6 @@ fn status_has_all_keys() {
         set(&["today_usd", "run_usd", "day_cap", "run_cap"])
     );
     assert_eq!(
-        keys(&s["newsapi"]),
-        set(&["tokens_remaining", "fallbacks_today", "tokens_today"])
-    );
-    assert_eq!(
         keys(&s["funnel"]),
         set(&["math_pit", "to_sonnet", "paper_buys"])
     );
@@ -462,7 +449,6 @@ fn status_has_all_keys() {
     );
     assert_eq!(s["phase"], "active");
     assert_eq!(s["day"], 1);
-    assert_eq!(s["newsapi"]["tokens_remaining"], 2000);
     assert_eq!(s["updated_ts"], START + 600);
 }
 
@@ -471,26 +457,21 @@ fn missing_keys_show_on_the_lights_while_active() {
     let f = started();
     let now = START + 600;
     let l = status::build(&f.conn, &f.settings, now).unwrap()["lights"].clone();
-    assert_eq!(s3(&l), ("down", "down", "off"), "no keys, run active");
+    assert_eq!(s2(&l), ("down", "down"), "no keys, run active");
 
     let data = f.dir.path().to_string_lossy().into_owned();
     let keyed = Settings::from_lookup(|k| match k {
         "PIT_DATA" => Some(data.clone()),
         "ANTHROPIC_API_KEY" => Some("sk-ant-x".into()),
-        "NEWSAPI_AI_KEY" => Some("nk".into()),
         _ => None,
     });
     let l = status::build(&f.conn, &keyed, now).unwrap()["lights"].clone();
-    assert_eq!(s3(&l), ("ok", "ok", "ok"), "keys set, idle");
+    assert_eq!(s2(&l), ("ok", "ok"), "key set, idle");
 }
 
-/// `(haiku, sonnet, newsapi)` lights.
-fn s3(l: &Value) -> (&str, &str, &str) {
-    (
-        l["haiku"].as_str().unwrap(),
-        l["sonnet"].as_str().unwrap(),
-        l["newsapi"].as_str().unwrap(),
-    )
+/// `(haiku, sonnet)` lights.
+fn s2(l: &Value) -> (&str, &str) {
+    (l["haiku"].as_str().unwrap(), l["sonnet"].as_str().unwrap())
 }
 
 #[test]
@@ -536,12 +517,11 @@ fn status_lights_and_hist() {
             &Value::from("down")
         )
     );
-    // No NewsAPI.ai key: its light is off. No Anthropic key but the run is not active: judged on activity.
+    // No Anthropic key but the run is not active: judged on activity.
     assert_eq!(
-        (&l["rss"], &l["newsapi"], &l["haiku"], &l["sonnet"]),
+        (&l["rss"], &l["haiku"], &l["sonnet"]),
         (
             &Value::from("warn"),
-            &Value::from("off"),
             &Value::from("ok"),
             &Value::from("down")
         )
@@ -662,11 +642,7 @@ fn report_has_every_section() {
     for section in [
         "candidate",
         "members",
-        "phrases",
         "searches",
-        "articles",
-        "haiku_verdicts",
-        "quote_checks",
         "sonnet_reviews",
         "paper_trades",
         "settlements",
@@ -916,6 +892,7 @@ async fn db_error_in_a_loop_step_is_returned_and_recorded() {
         news: &news,
         kalshi_base: "http://127.0.0.1:9",
         anthropic_base: "http://127.0.0.1:9",
+        search_allowed: true,
     };
     // Simulated database failure: the kv table (run window) is gone.
     c.execute_batch("ALTER TABLE kv RENAME TO kv_gone").unwrap();

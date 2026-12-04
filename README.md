@@ -66,7 +66,7 @@ If the market did resolve yes or no, use that `result` with `payout_c = contract
 ### Configuration
 
 Environment (the systemd unit loads `~/.config/informed-pit/env`, mode 600, never in git):
-`ANTHROPIC_API_KEY`, `NEWSAPI_AI_KEY` (optional fallback), `PIT_DATA` (default `~/informed-pit-data`),
+`ANTHROPIC_API_KEY`, `PIT_DATA` (default `~/informed-pit-data`),
 `PIT_SCORE_THRESHOLD` (80), `PIT_DAILY_USD_CAP` (3), `PIT_RUN_USD_CAP` (60), `PIT_MAX_CANDIDATES_PER_DAY` (30).
 Universe rules: `config/universe.toml`.
 

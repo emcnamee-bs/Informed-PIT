@@ -3,11 +3,10 @@
 //! Definitions the tile relies on:
 //! - **lights** (`ok` / `warn` / `down`, or `off` when the phase switches the part off): the watcher, scorer and
 //!   settlement are periodic, judged on the age of their last success (heartbeat in `kv`) against their period
-//!   (ok within 3 periods and no error in the last hour, warn within 10 periods, else down). RSS, NewsAPI,
-//!   Haiku and Sonnet only run for candidates, so they are judged on the last hour: no failure is ok (idle
-//!   included), failures next to successes warn, only failures is down. A missing key overrides that: no
-//!   `ANTHROPIC_API_KEY` while the run is active puts Haiku and Sonnet at down (no investigation can work),
-//!   and no `NEWSAPI_AI_KEY` puts NewsAPI at off (the fallback is not configured).
+//!   (ok within 3 periods and no error in the last hour, warn within 10 periods, else down). RSS, Haiku and
+//!   Sonnet only run for candidates, so they are judged on the last hour: no failure is ok (idle included),
+//!   failures next to successes warn, only failures is down. A missing key overrides that: no
+//!   `ANTHROPIC_API_KEY` while the run is active puts Haiku and Sonnet at down (no investigation can work).
 //! - **today**: candidates created on the current UTC day by status; `unexplained` counts those reviewed by
 //!   Sonnet on the Unexplained branch (they end as `bought` or `no_buy`); `dedup_suppressed` counts suppressed
 //!   repeat scores.
@@ -16,8 +15,8 @@
 //! - **trades**: `settled` counts every settlement, `voids` those that resolved neither yes nor no (R21: left
 //!   out of the verdict's `n`, its range and the win rate).
 //! - **series.days**: one point per UTC day of the run. `open_mtm_c` is the unrealised P&L of positions open at
-//!   the end of that day, marked at the last stored mid (`contracts x mid - cost - fee`). Spend is LLM spend
-//!   (NewsAPI.ai is the free tier, so it costs nothing); `net_after_costs_cum_c = pnl_cum_c - spend in cents`.
+//!   the end of that day, marked at the last stored mid (`contracts x mid - cost - fee`). Spend is LLM spend;
+//!   `net_after_costs_cum_c = pnl_cum_c - spend in cents`.
 //! - **score_hist**: scores stored in the last 24 h in 10-point buckets from 40 (empty when there are none).
 
 use std::path::Path;
@@ -28,7 +27,6 @@ use serde_json::{json, Value};
 
 use crate::config::Settings;
 use crate::llm::Model;
-use crate::news::newsapi;
 use crate::policy::Policy;
 use crate::run::{self, day_start, utc_date, Phase, DAY_S, KV_DEDUP_PREFIX, KV_HB_PREFIX};
 
@@ -111,11 +109,6 @@ fn lights(
         "watcher": periodic("watcher", 60, watching)?,
         "scorer": periodic("scorer", 60, watching)?,
         "rss": searches("rss")?,
-        "newsapi": if settings.newsapi_key.is_some() {
-            searches("newsapi")?
-        } else {
-            "off"
-        },
         "haiku": llm(Model::Haiku)?,
         "sonnet": llm(Model::Sonnet)?,
         "settlement": periodic("settlement", 600, phase != Phase::Finished)?,
@@ -318,7 +311,6 @@ pub fn build(conn: &Connection, settings: &Settings, now: i64) -> Result<Value> 
     let day = window
         .filter(|(s, _)| now >= *s)
         .map(|(s, _)| (now - s) / DAY_S + 1);
-    let day_from = day_start(now);
     let funnel_total = match window {
         Some(w) => funnel(conn, w, i64::MIN, i64::MAX)?,
         None => json!({"math_pit": 0, "to_sonnet": 0, "paper_buys": 0}),
@@ -349,19 +341,6 @@ pub fn build(conn: &Connection, settings: &Settings, now: i64) -> Result<Value> 
             "run_usd": run::spend_run(conn, now)?,
             "day_cap": settings.daily_usd_cap,
             "run_cap": settings.run_usd_cap,
-        },
-        "newsapi": {
-            "tokens_remaining": run::kv_i64(conn, "newsapi_tokens_remaining")?.unwrap_or(newsapi::START_TOKENS),
-            "fallbacks_today": count(
-                conn,
-                "SELECT COUNT(*) FROM searches WHERE source = 'newsapi' AND ts >= ?1 AND ts < ?2",
-                params![day_from, day_from + DAY_S],
-            )?,
-            "tokens_today": count(
-                conn,
-                "SELECT COALESCE(SUM(tokens_used), 0) FROM searches WHERE source = 'newsapi' AND ts >= ?1 AND ts < ?2",
-                params![day_from, day_from + DAY_S],
-            )?,
         },
         "funnel": funnel_total,
         "series": {"days": series(conn, phase, now)?},

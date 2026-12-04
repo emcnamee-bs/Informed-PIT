@@ -1,8 +1,7 @@
 //! `informed-pit report <candidate_id>`: the whole trail of one candidate, as JSON or readable text.
 //!
-//! Sections in pipeline order: candidate, member markets, phrases, searches, articles (with window decision),
-//! Haiku verdicts, quote checks, Sonnet review, LLM calls (metering only, not the prompt bodies, which stay in
-//! `llm_calls`), paper trade, settlement, events and errors.
+//! Sections in pipeline order: candidate, member markets, the Bing search, Sonnet reviews, LLM calls (metering
+//! only, not the prompt bodies, which stay in `llm_calls`), paper trades, settlements, events and errors.
 
 use anyhow::{bail, Result};
 use rusqlite::types::ValueRef;
@@ -19,31 +18,8 @@ const SECTIONS: &[(&str, &str)] = &[
         "SELECT * FROM candidate_markets WHERE candidate_id = ?1 ORDER BY ticker",
     ),
     (
-        "phrases",
-        "SELECT id, ts, attempt, accepted, reject_reason, phrase, llm_call_id FROM phrases
-         WHERE candidate_id = ?1 ORDER BY id",
-    ),
-    (
         "searches",
         "SELECT * FROM searches WHERE candidate_id = ?1 ORDER BY id",
-    ),
-    (
-        "articles",
-        "SELECT * FROM articles WHERE candidate_id = ?1 ORDER BY id",
-    ),
-    (
-        "wayback_checks",
-        "SELECT w.* FROM wayback_checks w JOIN articles a ON a.id = w.article_id
-         WHERE a.candidate_id = ?1 ORDER BY w.id",
-    ),
-    (
-        "haiku_verdicts",
-        "SELECT * FROM haiku_verdicts WHERE candidate_id = ?1 ORDER BY id",
-    ),
-    (
-        "quote_checks",
-        "SELECT q.* FROM quote_checks q JOIN haiku_verdicts h ON h.id = q.haiku_verdict_id
-         WHERE h.candidate_id = ?1 ORDER BY q.id",
     ),
     (
         "sonnet_reviews",

@@ -264,8 +264,8 @@ pub fn spend_run(conn: &Connection, now: i64) -> rusqlite::Result<f64> {
     spend_between(conn, since, now + 1)
 }
 
-/// The LLM cap is hit: day or run spend at its cap, or an investigation ended `cap_skipped` today (the
-/// governor refuses a call whose estimate would cross the cap before spend reaches it).
+/// The LLM cap is hit: day or run spend at its cap, or the governor refused a review today (it refuses a call
+/// whose estimate would cross the cap before spend reaches it; the policy records `cap_skipped:<scope>`).
 pub fn cap_hit(conn: &Connection, settings: &Settings, now: i64) -> rusqlite::Result<bool> {
     Ok(spend_today(conn, now)? >= settings.daily_usd_cap
         || spend_run(conn, now)? >= settings.run_usd_cap
@@ -790,9 +790,9 @@ pub async fn investigator_step(
         return Ok(InvestigatorStep::Idle);
     };
     match investigate::run_one(deps, id, now_fn).await {
-        Ok(FinalStatus::CapSkipped) => {
+        // The governor refused one of its reviews: today counts as cap-hit (Task 10 wires the rest).
+        Ok(FinalStatus::Decided) if investigate::governor_refused(conn, id)? => {
             mark_cap_hit_today(conn, now_fn())?;
-            expire_queued_cap_skipped(conn, log, now_fn())?;
         }
         Ok(_) => {}
         Err(e) => {
@@ -824,6 +824,8 @@ async fn investigator_loop(
         news: &news,
         kalshi_base: kalshi::DEFAULT_BASE,
         anthropic_base: llm::ANTHROPIC_BASE,
+        // Task 10 sets this from the 80 % search-pressure rule before each candidate.
+        search_allowed: true,
     };
     loop {
         match investigator_step(&deps, &now_ts).await {

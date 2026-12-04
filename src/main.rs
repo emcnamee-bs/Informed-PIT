@@ -63,9 +63,8 @@ enum Command {
     },
     /// One tiny Haiku and one tiny Sonnet JSON call (needs ANTHROPIC_API_KEY; costs well under one cent).
     LlmSmoke,
-    /// One live Bing News RSS search for QUERY (no key needed; never calls NewsAPI.ai). Prints the hit count, how
-    /// many links resolve to publisher URLs, and for the first five whether the page's metadata gives a publish
-    /// time (fetches those five pages).
+    /// One live Bing News RSS search for QUERY (no key needed). Prints the hit count, the hits' ages and how
+    /// many links carry a publisher URL.
     NewsSmoke {
         /// Search text, used as the RSS `q` as given.
         query: String,
@@ -305,41 +304,20 @@ async fn news_smoke_cmd(query: &str) -> Result<()> {
             res.hits.len()
         );
     }
-    let resolved: Vec<(&informed_pit::news::Hit, Option<String>)> = res
+    let n_resolved = res
         .hits
         .iter()
-        .map(|h| (h, informed_pit::news::article::resolve_link(&h.link).ok()))
-        .collect();
-    let n_resolved = resolved.iter().filter(|(_, u)| u.is_some()).count();
+        .filter(|h| {
+            reqwest::Url::parse(&h.link)
+                .ok()
+                .and_then(|u| informed_pit::news::bing_publisher_url(&u))
+                .is_some()
+        })
+        .count();
     println!(
-        "{n_resolved} of {} links resolve to publisher URLs",
+        "{n_resolved} of {} links carry a publisher URL",
         res.hits.len()
     );
-    let mut with_time = 0;
-    let mut fetched = 0;
-    for (h, url) in resolved.iter().filter(|(_, u)| u.is_some()).take(5) {
-        let url = url.as_deref().unwrap_or_default();
-        match informed_pit::news::article::fetch(&http, url, 0).await {
-            Ok(page) => {
-                fetched += 1;
-                let meta = informed_pit::news::pubtime::extract_pub_ts(&page.html);
-                with_time += usize::from(meta.is_some());
-                let delta_h = match (meta, h.rss_pub_ts) {
-                    (Some((m, _)), Some(r)) => format!("{:+.2} h", (m - r) as f64 / 3600.0),
-                    _ => "n/a".to_string(),
-                };
-                println!(
-                    "  {} | rss pub {:?} | page time {:?} | page minus rss {delta_h} | text {} chars | {url}",
-                    h.source,
-                    h.rss_pub_ts,
-                    meta,
-                    page.text.chars().count()
-                );
-            }
-            Err(e) => println!("  {} | fetch failed: {e:#} | {url}", h.source),
-        }
-    }
-    println!("of the first 5 resolved links: {fetched} fetched, {with_time} with a metadata publish time");
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

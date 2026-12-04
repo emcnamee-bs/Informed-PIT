@@ -73,8 +73,6 @@ async fn fx_with(daily_cap: Option<&str>) -> Fx {
     let srv = MockServer::start().await;
     let ep = NewsEndpoints {
         rss_base: srv.uri(),
-        newsapi_base: srv.uri(),
-        wayback_base: srv.uri(),
     };
     let data = dir.path().to_string_lossy().to_string();
     let cap = daily_cap.map(str::to_string);
@@ -109,6 +107,7 @@ async fn run(f: &Fx, now: i64, run_cap_hit: bool) -> informed_pit::labels::Label
         news: &f.ep,
         kalshi_base: &base,
         anthropic_base: &base,
+        search_allowed: true,
     };
     run_due(&deps, now, true, run_cap_hit).await.unwrap()
 }

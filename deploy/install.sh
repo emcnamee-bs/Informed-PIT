@@ -14,7 +14,7 @@ CFG=~/.config/informed-pit/env
 if [ ! -f "$CFG" ]; then
   umask 077
   printf '%s\n' '# Informed-PIT settings (mode 600). Fill in keys; never commit this file.' \
-    'ANTHROPIC_API_KEY=' 'NEWSAPI_AI_KEY=' > "$CFG"
+    'ANTHROPIC_API_KEY=' > "$CFG"
 fi
 chmod 600 "$CFG"
 systemctl --user daemon-reload

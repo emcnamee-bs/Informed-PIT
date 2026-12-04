@@ -1,36 +1,33 @@
-//! Investigation state machine end to end, every external service mocked: Bing RSS, the article page,
-//! Anthropic (phrases, per-article Haiku, Sonnet) and Kalshi (markets, market, order book).
+//! The investigator as a policy runner, end to end, every external service mocked: Kalshi (markets, market,
+//! order book), Bing RSS (one request, not read) and Anthropic (P0's run-1 review, P2's bars review, P3's
+//! search review). Each policy writes exactly one `policy_decisions` row per candidate.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use informed_pit::candidates::next_queued;
 use informed_pit::config::Settings;
 use informed_pit::db;
 use informed_pit::eventlog::EventLog;
-use informed_pit::hostguard::HostGuard;
 use informed_pit::http::Http;
 use informed_pit::investigate::{recover_on_boot, run_one, Deps, FinalStatus};
 use informed_pit::news::NewsEndpoints;
+use informed_pit::review::SYSTEM_PROMPT_V1;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
-
-const OG: &str = include_str!("fixtures/articles/og_time.html");
 
 /// Move started 2026-11-18 14:00 UTC.
 const MOVE_START: i64 = 1_795_010_400;
-/// The candidate was created at 14:30 (the article's own publish time).
+/// The candidate was created at 14:30.
 const CREATED: i64 = 1_795_012_200;
 /// Investigation clock: five minutes after creation.
 const NOW: i64 = CREATED + 300;
 const CAND: i64 = 1;
-/// A quote that really is in og_time.html.
-const REAL_QUOTE: &str = "left its benchmark interest rate unchanged";
 
 struct Fx {
     _dir: TempDir,
@@ -43,24 +40,34 @@ struct Fx {
     clock: Arc<AtomicI64>,
 }
 
-async fn fx_with(daily_cap: Option<&str>) -> Fx {
+async fn fx() -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let conn = db::open(&dir.path().join("pit.db")).unwrap();
     conn.execute(
-        "INSERT INTO candidates (id, event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts, best_to_c, from_c)
-         VALUES (?1, 'EV', 'yes', ?2, 92, 'queued', ?3, ?3, 62, 40)",
-        params![CAND, MOVE_START, CREATED],
+        "INSERT INTO candidates (id, event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts,
+             best_to_c, from_c, series_tag, features_json)
+         VALUES (?1, 'EV', 'yes', ?2, 92, 'queued', ?3, ?3, 62, 40, 'news', ?4)",
+        params![
+            CAND,
+            MOVE_START,
+            CREATED,
+            // Only the first member's flow: the investigator must read the best member's instead.
+            json!({"max_print": 5000, "n_prints": 1, "top_share": 1.0}).to_string()
+        ],
     )
     .unwrap();
-    // The best market, and a late joiner with a lower score.
-    for (ticker, total, from_c, to_c) in [("M-1", 92.0, 40, 62), ("M-2", 85.0, 30, 45)] {
+    // The best market, and a late joiner with a lower score (and a flow that would fail the prefilter).
+    for (ticker, total, from_c, to_c, max_print) in
+        [("M-2", 85.0, 30, 45, 5000), ("M-1", 92.0, 40, 62, 50)]
+    {
         conn.execute(
             "INSERT INTO candidate_markets (candidate_id, ticker, score_json) VALUES (?1, ?2, ?3)",
             params![
                 CAND,
                 ticker,
                 json!({"ticker": ticker, "total": total, "from_c": from_c, "to_c": to_c, "window_min": 30,
-                       "direction": "yes", "move_start_ts": MOVE_START})
+                       "direction": "yes", "move_start_ts": MOVE_START, "max_print": max_print,
+                       "n_prints": 12, "top_share": 0.3})
                 .to_string()
             ],
         )
@@ -82,20 +89,15 @@ async fn fx_with(daily_cap: Option<&str>) -> Fx {
         .unwrap();
     }
     let http = Http::with_spacing(EventLog::new(dir.path()), HashMap::new())
-        .with_backoff_base(Duration::from_millis(1))
-        .with_article_guard(HostGuard::allowing_loopback());
+        .with_backoff_base(Duration::from_millis(1));
     let srv = MockServer::start().await;
     let ep = NewsEndpoints {
         rss_base: srv.uri(),
-        newsapi_base: srv.uri(),
-        wayback_base: srv.uri(),
     };
     let data = dir.path().to_string_lossy().to_string();
-    let cap = daily_cap.map(str::to_string);
     let settings = Settings::from_lookup(move |k| match k {
         "ANTHROPIC_API_KEY" => Some("sk-ant-test".to_string()),
         "PIT_DATA" => Some(data.clone()),
-        "PIT_DAILY_USD_CAP" => cap.clone(),
         _ => None,
     });
     Fx {
@@ -110,11 +112,7 @@ async fn fx_with(daily_cap: Option<&str>) -> Fx {
     }
 }
 
-async fn fx() -> Fx {
-    fx_with(None).await
-}
-
-async fn run(fx: &Fx) -> FinalStatus {
+async fn run_with(fx: &Fx, search_allowed: bool) -> FinalStatus {
     let base = fx.srv.uri();
     let deps = Deps {
         http: &fx.http,
@@ -124,82 +122,112 @@ async fn run(fx: &Fx) -> FinalStatus {
         news: &fx.ep,
         kalshi_base: &base,
         anthropic_base: &base,
+        search_allowed,
     };
     let clock = fx.clock.clone();
     let now_fn = move || clock.load(Ordering::SeqCst);
     run_one(&deps, CAND, &now_fn).await.unwrap()
 }
 
+async fn run(fx: &Fx) -> FinalStatus {
+    run_with(fx, true).await
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Mocks
 // ---------------------------------------------------------------------------------------------------------
 
-fn reply(model: &str, v: &Value) -> Value {
+fn reply(v: &Value) -> Value {
     json!({
-        "id": "msg_1", "type": "message", "role": "assistant", "model": model,
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5-5",
         "content": [{"type": "text", "text": v.to_string()}],
         "stop_reason": "end_turn",
         "usage": {"input_tokens": 800, "output_tokens": 90}
     })
 }
 
-fn not_relevant() -> Value {
-    json!({"relevant": false, "points_to": "neither", "strength": 0, "explains_move": false,
-           "quote": "", "reason": "about something else"})
-}
-
-fn explains() -> Value {
-    json!({"relevant": true, "points_to": "yes", "strength": 3, "explains_move": true,
-           "quote": REAL_QUOTE, "reason": "the decision drove the move"})
-}
-
-fn sonnet(decision: &str, side: &str, ticker: Option<&str>, hallucination: bool) -> Value {
-    json!({"haiku_errors": [], "hallucination_found": hallucination, "explained_by_public_info": false,
-           "explaining_articles": [], "decision": decision, "side": side, "ticker": ticker,
+/// A run-1 (P0) answer.
+fn v1(decision: &str, ticker: Option<&str>) -> Value {
+    json!({"haiku_errors": [], "hallucination_found": false, "explained_by_public_info": false,
+           "explaining_articles": [], "decision": decision, "side": "yes", "ticker": ticker,
            "reason": "no public news explains a move this fast"})
 }
 
-async fn mount_phrases(fx: &Fx) {
-    let phrases: Vec<String> = (1..=50).map(|n| format!("fed signal {n}")).collect();
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .and(body_string_contains("Write search phrases"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(reply("claude-haiku-5-5", &json!({"phrases": phrases}))),
-        )
-        .named("haiku phrases")
-        .mount(&fx.srv)
-        .await;
+/// A v2 (P2 / P3) answer.
+fn v2(decision: &str, probability: f64) -> Value {
+    json!({"explained_by_public_info": false, "explaining_sources": [], "other_sources": [],
+           "decision": decision, "side": "yes", "ticker": if decision == "buy" { json!("M-1") } else { Value::Null },
+           "probability": probability, "reason": "nothing public explains it"})
 }
 
-async fn mount_verdict(fx: &Fx, v: Value) {
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .and(body_string_contains("You check whether one news article"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(reply("claude-haiku-5-5", &v)))
-        .named("haiku verdict")
-        .mount(&fx.srv)
-        .await;
+/// Which review a request is: P3 carries the tools, P2 the v2 bars prompt, P0 the run-1 prompt.
+fn kind_of(body: &str) -> &'static str {
+    if body.contains("web_search_20260209") {
+        "P3"
+    } else if body.contains("there is no news search") {
+        "P2"
+    } else if body.contains("You are the verifier in a paper-trading study") {
+        "P0"
+    } else {
+        "other"
+    }
 }
 
-/// `None`: Sonnet must not be called at all.
-async fn mount_sonnet(fx: &Fx, v: Option<Value>) {
-    let m = Mock::given(method("POST"))
+/// Every Anthropic request, answered per review kind. `None` answers 400 (a non-retryable API error). When
+/// `bump_on_p3` is set, the clock jumps there as P3's review is served.
+struct Sonnet {
+    answers: HashMap<&'static str, Option<Value>>,
+    seen: Arc<Mutex<Vec<(&'static str, Value)>>>,
+    clock: Arc<AtomicI64>,
+    bump_on_p3: Option<i64>,
+}
+
+impl Respond for Sonnet {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let text = String::from_utf8_lossy(&req.body).into_owned();
+        let kind = kind_of(&text);
+        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        self.seen.lock().unwrap().push((kind, body));
+        if kind == "P3" {
+            if let Some(to) = self.bump_on_p3 {
+                self.clock.store(to, Ordering::SeqCst);
+            }
+        }
+        match self.answers.get(kind).cloned().flatten() {
+            Some(v) => ResponseTemplate::new(200).set_body_json(reply(&v)),
+            None => ResponseTemplate::new(400).set_body_json(
+                json!({"type": "error", "error": {"type": "invalid_request_error", "message": "nope"}}),
+            ),
+        }
+    }
+}
+
+type Seen = Arc<Mutex<Vec<(&'static str, Value)>>>;
+
+async fn mount_sonnet(
+    fx: &Fx,
+    p0: Option<Value>,
+    p2: Option<Value>,
+    p3: Option<Value>,
+    bump_on_p3: Option<i64>,
+) -> Seen {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let answers = HashMap::from([("P0", p0), ("P2", p2), ("P3", p3)]);
+    Mock::given(method("POST"))
         .and(path("/v1/messages"))
-        .and(body_string_contains("claude-sonnet-5-5"));
-    let (response, calls) = match v {
-        Some(v) => (
-            ResponseTemplate::new(200).set_body_json(reply("claude-sonnet-5-5", &v)),
-            1,
-        ),
-        None => (ResponseTemplate::new(500), 0),
-    };
-    m.respond_with(response)
-        .expect(calls)
-        .named("sonnet review")
+        .respond_with(Sonnet {
+            answers,
+            seen: seen.clone(),
+            clock: fx.clock.clone(),
+            bump_on_p3,
+        })
         .mount(&fx.srv)
         .await;
+    seen
+}
+
+fn kinds(seen: &Seen) -> Vec<&'static str> {
+    seen.lock().unwrap().iter().map(|(k, _)| *k).collect()
 }
 
 fn iso(ts: i64) -> String {
@@ -219,31 +247,24 @@ fn market(ticker: &str, bid: f64, ask: f64) -> Value {
     })
 }
 
-/// `GET /markets?tickers=...` with M-1 at `bid`/`ask`; `times` limits how often this answer is given.
-async fn mount_markets(fx: &Fx, bid: f64, ask: f64, times: Option<u64>) {
-    let body =
-        json!({"cursor": "", "markets": [market("M-1", bid, ask), market("M-2", 44.0, 46.0)]});
-    let m = Mock::given(method("GET"))
-        .and(path("/markets"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(body));
-    match times {
-        Some(n) => m.up_to_n_times(n).mount(&fx.srv).await,
-        None => m.mount(&fx.srv).await,
+/// `GET /markets?tickers=...` with M-1 at `bid`/`ask` (M-1 left out when `None`).
+async fn mount_markets(fx: &Fx, m1: Option<(f64, f64)>) {
+    let mut markets = vec![market("M-2", 44.0, 46.0)];
+    if let Some((bid, ask)) = m1 {
+        markets.insert(0, market("M-1", bid, ask));
     }
+    Mock::given(method("GET"))
+        .and(path("/markets"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"cursor": "", "markets": markets})),
+        )
+        .mount(&fx.srv)
+        .await;
 }
 
-/// The paper ledger's market and book reads; `expect` is how many book reads the test expects.
+/// The paper ledger's market and book reads; `expect` is how many book reads the test expects. The book's
+/// YES asks: 10 at 60 c, 20 at 62 c.
 async fn mount_paper(fx: &Fx, expect: u64) {
-    mount_paper_book(
-        fx,
-        json!([["0.3800", "20.00"], ["0.4000", "10.00"]]),
-        expect,
-    )
-    .await;
-}
-
-/// Like [`mount_paper`] with the book's NO bids (`[["dollars", "contracts"], ...]`; yes asks are 1 minus these).
-async fn mount_paper_book(fx: &Fx, no_bids: Value, expect: u64) {
     Mock::given(method("GET"))
         .and(path("/markets/M-1"))
         .respond_with(
@@ -253,51 +274,20 @@ async fn mount_paper_book(fx: &Fx, no_bids: Value, expect: u64) {
         .await;
     Mock::given(method("GET"))
         .and(path("/markets/M-1/orderbook"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"orderbook_fp": {"yes_dollars": [], "no_dollars": no_bids}})),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"orderbook_fp": {"yes_dollars": [], "no_dollars": [["0.3800", "20.00"], ["0.4000", "10.00"]]}}),
+        ))
         .expect(expect)
         .named("order book")
         .mount(&fx.srv)
         .await;
 }
 
-/// A second article, published 14:32 UTC (inside the window), that only some tests serve.
-const A2: &str = "<!doctype html><html><head><title>Fed officials weigh December options</title>\
-<meta property=\"article:published_time\" content=\"2026-11-18T14:32:00Z\"></head><body><article>\
-<p>Several Federal Reserve officials said on Wednesday that they are weighing their options for December, \
-with some pointing to softer hiring data and others to inflation that remains above target.</p>\
-<p>No decision has been made, the officials said, and markets continue to price a range of outcomes.</p>\
-</article></body></html>";
-
-async fn mount_news(fx: &Fx) {
-    mount_news_with(fx, false).await;
-}
-
-/// The RSS feed (with article a2 too when `with_a2`) and the article pages.
-async fn mount_news_with(fx: &Fx, with_a2: bool) {
-    let mut items = format!(
-        "<item><title>Fed holds rates steady</title><link>{}/a1</link>\
-         <description>The Federal Reserve left rates unchanged.</description></item>",
-        fx.srv.uri()
-    );
-    if with_a2 {
-        items.push_str(&format!(
-            "<item><title>Fed officials weigh December options</title><link>{}/a2</link>\
-             <description>Officials weigh options.</description></item>",
-            fx.srv.uri()
-        ));
-        Mock::given(method("GET"))
-            .and(path("/a2"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(A2, "text/html; charset=utf-8"))
-            .mount(&fx.srv)
-            .await;
-    }
-    let rss = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\" ?><rss version=\"2.0\"><channel><title>t</title>{items}\
-         </channel></rss>"
-    );
+/// Bing RSS: an empty, valid feed.
+async fn mount_rss(fx: &Fx) {
+    let rss =
+        "<?xml version=\"1.0\" encoding=\"utf-8\" ?><rss version=\"2.0\"><channel><title>t</title>\
+               </channel></rss>";
     Mock::given(method("GET"))
         .and(path("/news/search"))
         .respond_with(
@@ -305,35 +295,6 @@ async fn mount_news_with(fx: &Fx, with_a2: bool) {
         )
         .mount(&fx.srv)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/a1"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(OG, "text/html; charset=utf-8"))
-        .mount(&fx.srv)
-        .await;
-}
-
-/// Everything for a run that reaches the Sonnet review.
-async fn mount_all(fx: &Fx, verdict: Value, review: Option<Value>, book_reads: u64) {
-    mount_phrases(fx).await;
-    mount_verdict(fx, verdict).await;
-    mount_sonnet(fx, review).await;
-    mount_markets(fx, 60.0, 64.0, None).await;
-    mount_paper(fx, book_reads).await;
-    mount_news(fx).await;
-}
-
-/// Answers like a normal Haiku verdict, and moves the fake clock while doing so.
-struct AdvanceClock {
-    clock: Arc<AtomicI64>,
-    to: i64,
-    body: Value,
-}
-
-impl Respond for AdvanceClock {
-    fn respond(&self, _: &Request) -> ResponseTemplate {
-        self.clock.store(self.to, Ordering::SeqCst);
-        ResponseTemplate::new(200).set_body_json(&self.body)
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -351,6 +312,22 @@ fn status(conn: &Connection) -> (String, Option<String>) {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .unwrap()
+}
+
+/// `(policy, decision, reason)` of every `policy_decisions` row, by policy.
+fn decisions(conn: &Connection) -> Vec<(String, String, String)> {
+    conn.prepare(
+        "SELECT policy, decision, COALESCE(reason, '') FROM policy_decisions WHERE candidate_id = ?1 ORDER BY policy",
+    )
+    .unwrap()
+    .query_map([CAND], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+fn d(policy: &str, decision: &str, reason: &str) -> (String, String, String) {
+    (policy.into(), decision.into(), reason.into())
 }
 
 /// `(from, to, reason)` of every `candidate_state` event, in order.
@@ -374,262 +351,322 @@ fn t(from: &str, to: &str, reason: &str) -> (String, String, String) {
     (from.into(), to.into(), reason.into())
 }
 
-fn sonnet_request_last(conn: &Connection) -> String {
-    conn.query_row(
-        "SELECT request_json FROM llm_calls WHERE role = 'sonnet_review' ORDER BY id DESC LIMIT 1",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
-fn sonnet_request(conn: &Connection) -> String {
-    conn.query_row(
-        "SELECT request_json FROM llm_calls WHERE role = 'sonnet_review'",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
 // ---------------------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn full_path_unexplained_buys() {
+async fn four_policies_decide_and_only_two_buy() {
     let fx = fx().await;
-    mount_all(
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_paper(&fx, 2).await;
+    mount_rss(&fx).await;
+    let seen = mount_sonnet(
         &fx,
-        not_relevant(),
-        Some(sonnet("buy", "yes", Some("M-1"), false)),
-        1,
+        Some(v1("no_buy", None)),
+        Some(v2("buy", 0.80)),
+        Some(v2("buy", 0.60)),
+        None,
     )
     .await;
 
-    assert_eq!(run(&fx).await, FinalStatus::Bought);
-    assert_eq!(status(&fx.conn), ("bought".into(), Some("ok".into())));
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    assert_eq!(
+        decisions(&fx.conn),
+        vec![
+            d("P0", "no_buy", "sonnet_no_buy"),
+            d("P1", "buy", "ok"),
+            d("P2", "buy", "ok"),
+            d("P3", "no_buy", "probability"),
+        ]
+    );
+    assert_eq!(kinds(&seen), vec!["P0", "P2", "P3"]);
+    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=2".into())));
     assert_eq!(
         transitions(&fx.conn),
         vec![
             t("queued", "investigating", "start"),
-            t("investigating", "bought", "ok")
+            t("investigating", "decided", "buys=2")
         ]
     );
-    let (ticker, side, contracts): (String, String, i64) = fx
+
+    // P1 and P2 each hold their own fixed-risk limit trade: side mid 62, limit 65, floor(1500 / 62) = 24.
+    let trades: Vec<(String, i64, i64)> = fx
+        .conn
+        .prepare("SELECT policy, contracts, cost_c FROM paper_trades ORDER BY policy")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        trades,
+        vec![
+            ("P1".into(), 24, 10 * 60 + 14 * 62),
+            ("P2".into(), 24, 10 * 60 + 14 * 62)
+        ]
+    );
+    let (mid, limit, size, prefilter_ok, has_trade, has_review): (f64, i64, i64, bool, bool, bool) = fx
         .conn
         .query_row(
-            "SELECT ticker, side, contracts FROM paper_trades WHERE candidate_id = 1",
+            "SELECT side_mid_c, limit_c, size, prefilter_ok, trade_id IS NOT NULL, review_id IS NOT NULL
+             FROM policy_decisions WHERE policy = 'P2'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .unwrap();
     assert_eq!(
-        (ticker.as_str(), side.as_str(), contracts),
-        ("M-1", "yes", 25)
+        (mid, limit, size, prefilter_ok, has_trade, has_review),
+        (62.0, 65, 24, true, true, true)
     );
-
-    let (branch, decision, final_buy, final_reason, call): (String, String, bool, String, Option<i64>) = fx
-        .conn
-        .query_row(
-            "SELECT branch, decision, final_buy, final_reason, llm_call_id FROM sonnet_reviews WHERE candidate_id = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        (
-            branch.as_str(),
-            decision.as_str(),
-            final_buy,
-            final_reason.as_str()
-        ),
-        ("unexplained", "buy", true, "ok")
-    );
-    assert!(call.is_some());
-
-    // Sonnet saw both markets (late joiner too), the bars and the verdict, but no text of an article
-    // Haiku did not mark relevant.
-    let req = sonnet_request(&fx.conn);
-    assert!(req.contains("M-2"), "late joiner shown");
-    assert!(req.contains("minute_bars") && req.contains("about something else"));
-    assert!(
-        !req.contains("Chair Jerome Powell"),
-        "irrelevant article text withheld"
-    );
-    assert!(req.contains("search_coverage") && req.contains("rss_ok"));
-    assert!(
-        req.contains("\"max_tokens\":16000"),
-        "review output cap (R20)"
-    );
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn explained_path_no_buy_even_if_sonnet_disagrees() {
-    let fx = fx().await;
-    mount_all(
-        &fx,
-        explains(),
-        Some(sonnet("buy", "yes", Some("M-1"), false)),
-        0,
-    )
-    .await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Explained);
-    assert_eq!(
-        status(&fx.conn),
-        ("explained".into(), Some("sonnet_disagrees".into()))
-    );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
+    // P0's review is linked to its row; P1 has none.
     assert_eq!(
         count(
             &fx.conn,
-            "SELECT COUNT(*) FROM events WHERE kind = 'sonnet_disagrees'"
+            "SELECT COUNT(*) FROM policy_decisions p JOIN sonnet_reviews s ON s.id = p.review_id
+             WHERE p.policy = 'P0' AND s.kind = 'bars_v1'"
         ),
         1
     );
-    let (branch, final_buy, final_reason): (String, bool, String) = fx
-        .conn
-        .query_row(
-            "SELECT branch, final_buy, final_reason FROM sonnet_reviews",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
     assert_eq!(
-        (branch.as_str(), final_buy, final_reason.as_str()),
-        ("explained", false, "explained_path")
+        count(
+            &fx.conn,
+            "SELECT COUNT(*) FROM policy_decisions WHERE policy = 'P1' AND review_id IS NULL"
+        ),
+        1
     );
-    // The relevant article's full text went to Sonnet.
-    assert!(sonnet_request(&fx.conn).contains("Chair Jerome Powell"));
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn hallucination_blocks_buy() {
-    let fx = fx().await;
-    mount_all(
-        &fx,
-        not_relevant(),
-        Some(sonnet("buy", "yes", Some("M-1"), true)),
-        0,
-    )
-    .await;
-
-    assert_eq!(run(&fx).await, FinalStatus::NoBuy);
+    // One event per decision, and one Bing request recorded but not read.
     assert_eq!(
-        status(&fx.conn),
-        ("no_buy".into(), Some("hallucination".into()))
+        count(
+            &fx.conn,
+            "SELECT COUNT(*) FROM events WHERE kind = 'policy_decision'"
+        ),
+        4
     );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
     assert_eq!(
-        count(&fx.conn, "SELECT hallucination_found FROM sonnet_reviews"),
+        count(
+            &fx.conn,
+            "SELECT COUNT(*) FROM searches WHERE candidate_id = 1 AND source = 'rss' AND ok = 1"
+        ),
         1
     );
 }
 
 #[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn side_mismatch_blocks_buy() {
+async fn prefilter_failure_skips_p2_p3_reviews() {
     let fx = fx().await;
-    mount_all(
+    // YES mid 90: outside the 45..85 side-price band.
+    mount_markets(&fx, Some((89.0, 91.0))).await;
+    mount_paper(&fx, 0).await;
+    mount_rss(&fx).await;
+    let seen = mount_sonnet(
         &fx,
-        not_relevant(),
-        Some(sonnet("buy", "no", Some("M-1"), false)),
-        0,
+        Some(v1("no_buy", None)),
+        Some(v2("buy", 0.99)),
+        Some(v2("buy", 0.99)),
+        None,
     )
     .await;
 
-    assert_eq!(run(&fx).await, FinalStatus::NoBuy);
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
     assert_eq!(
-        status(&fx.conn),
-        ("no_buy".into(), Some("side_mismatch".into()))
+        decisions(&fx.conn),
+        vec![
+            d("P0", "no_buy", "sonnet_no_buy"),
+            d("P1", "no_buy", "prefilter:side_price"),
+            d("P2", "no_buy", "prefilter:side_price"),
+            d("P3", "no_buy", "prefilter:side_price"),
+        ]
     );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
-}
-
-#[tokio::test]
-async fn stale_after_20_minutes() {
-    let fx = fx().await;
-    mount_phrases(&fx).await;
-    // Judging the article takes the clock past 20 minutes since the candidate was created.
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .and(body_string_contains("You check whether one news article"))
-        .respond_with(AdvanceClock {
-            clock: fx.clock.clone(),
-            to: CREATED + 21 * 60,
-            body: reply("claude-haiku-5-5", &not_relevant()),
-        })
-        .mount(&fx.srv)
-        .await;
-    mount_sonnet(&fx, None).await;
-    mount_markets(&fx, 60.0, 64.0, None).await;
-    mount_paper(&fx, 0).await;
-    mount_news(&fx).await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Stale);
-    assert_eq!(
-        status(&fx.conn),
-        ("stale".into(), Some("elapsed_20min".into()))
-    );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM haiku_verdicts"), 1);
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM sonnet_reviews"), 0);
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
-}
-
-#[tokio::test]
-async fn stale_when_price_reverses_past_from() {
-    let fx = fx().await;
-    mount_phrases(&fx).await;
-    mount_verdict(&fx, not_relevant()).await;
-    mount_sonnet(&fx, None).await;
-    // At the start and after collecting M-1 is at 62; by the review it is back at 39, below its move start of 40.
-    mount_markets(&fx, 60.0, 64.0, Some(2)).await;
-    mount_markets(&fx, 38.0, 40.0, None).await;
-    mount_paper(&fx, 0).await;
-    mount_news(&fx).await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Stale);
-    assert_eq!(
-        status(&fx.conn),
-        ("stale".into(), Some("price_reversed".into()))
-    );
-    let detail: String = fx
+    assert_eq!(kinds(&seen), vec!["P0"], "only P0's review is paid for");
+    // The prefilter result is stored for P0 too.
+    let (ok, why): (bool, String) = fx
         .conn
         .query_row(
-            "SELECT payload FROM events WHERE kind = 'candidate_state' ORDER BY id DESC LIMIT 1",
+            "SELECT prefilter_ok, prefilter_reason FROM policy_decisions WHERE policy = 'P0'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    let v: Value = serde_json::from_str(&detail).unwrap();
-    assert_eq!(v["detail"]["stage"], "before_review");
-    assert_eq!(v["detail"]["mid_c"], 39.0);
+    assert_eq!((ok, why.as_str()), (false, "side_price"));
+    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=0".into())));
 }
 
 #[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn cap_hit_marks_cap_skipped() {
-    // $0.01/day: the Haiku calls fit, the Sonnet reservation (16,000 output tokens at $10/MTok) does not.
-    let fx = fx_with(Some("0.01")).await;
-    mount_all(&fx, not_relevant(), None, 0).await;
+async fn search_pressure_marks_p3_cap_skipped() {
+    let fx = fx().await;
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_paper(&fx, 1).await;
+    mount_rss(&fx).await;
+    let seen = mount_sonnet(
+        &fx,
+        Some(v1("no_buy", None)),
+        Some(v2("no_buy", 0.50)),
+        Some(v2("buy", 0.99)),
+        None,
+    )
+    .await;
 
-    assert_eq!(run(&fx).await, FinalStatus::CapSkipped);
+    assert_eq!(run_with(&fx, false).await, FinalStatus::Decided);
     assert_eq!(
-        status(&fx.conn),
-        ("cap_skipped".into(), Some("cap_hit".into()))
+        decisions(&fx.conn),
+        vec![
+            d("P0", "no_buy", "sonnet_no_buy"),
+            d("P1", "buy", "ok"),
+            d("P2", "no_buy", "sonnet_no_buy"),
+            d("P3", "no_buy", "cap_skipped:search_pressure"),
+        ]
     );
-    // What was paid for before the cap stays.
+    assert_eq!(kinds(&seen), vec!["P0", "P2"], "no search request");
+    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=1".into())));
+}
+
+#[tokio::test]
+async fn missing_market_records_market_unavailable_for_all() {
+    let fx = fx().await;
+    Mock::given(method("GET"))
+        .and(path("/markets"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"cursor": "", "markets": []})),
+        )
+        .mount(&fx.srv)
+        .await;
+    mount_paper(&fx, 0).await;
+    mount_rss(&fx).await;
+    let seen = mount_sonnet(&fx, None, None, None, None).await;
+
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
     assert_eq!(
-        count(&fx.conn, "SELECT COUNT(*) FROM phrases WHERE accepted = 1"),
-        50
+        decisions(&fx.conn),
+        vec![
+            d("P0", "no_buy", "market_unavailable"),
+            d("P1", "no_buy", "market_unavailable"),
+            d("P2", "no_buy", "market_unavailable"),
+            d("P3", "no_buy", "market_unavailable"),
+        ]
     );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM haiku_verdicts"), 1);
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM sonnet_reviews"), 0);
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
+    assert!(kinds(&seen).is_empty());
+    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=0".into())));
+    assert_eq!(
+        count(
+            &fx.conn,
+            "SELECT COUNT(*) FROM events WHERE kind = 'policy_decision'"
+        ),
+        4
+    );
+}
+
+#[tokio::test]
+async fn stale_is_per_policy() {
+    let fx = fx().await;
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_paper(&fx, 1).await;
+    mount_rss(&fx).await;
+    // P3's search review returns 21 minutes after the candidate was created.
+    let seen = mount_sonnet(
+        &fx,
+        Some(v1("no_buy", None)),
+        Some(v2("no_buy", 0.50)),
+        Some(v2("buy", 0.99)),
+        Some(CREATED + 21 * 60),
+    )
+    .await;
+
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    assert_eq!(
+        decisions(&fx.conn),
+        vec![
+            d("P0", "no_buy", "sonnet_no_buy"),
+            d("P1", "buy", "ok"),
+            d("P2", "no_buy", "sonnet_no_buy"),
+            d("P3", "no_buy", "stale"),
+        ]
+    );
+    assert_eq!(kinds(&seen), vec!["P0", "P2", "P3"]);
+    let detail: Value = serde_json::from_str(
+        &fx.conn
+            .query_row(
+                "SELECT detail_json FROM policy_decisions WHERE policy = 'P3'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(detail["stale"], "elapsed_20min", "{detail}");
+    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=1".into())));
+}
+
+#[tokio::test]
+async fn p0_uses_run_1_prompt_and_medium_effort() {
+    let fx = fx().await;
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_paper(&fx, 2).await;
+    mount_rss(&fx).await;
+    let seen = mount_sonnet(
+        &fx,
+        Some(v1("buy", Some("M-1"))),
+        Some(v2("no_buy", 0.50)),
+        Some(v2("no_buy", 0.50)),
+        None,
+    )
+    .await;
+
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    let p0: Vec<Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| *k == "P0")
+        .map(|(_, b)| b.clone())
+        .collect();
+    assert_eq!(p0.len(), 1);
+    let body = &p0[0];
+    assert_eq!(body["system"], SYSTEM_PROMPT_V1);
+    assert_eq!(body["output_config"]["effort"], "medium");
+    assert_eq!(body["model"], "claude-sonnet-5-5");
+    assert!(body.get("tools").is_none());
+    // P0's buy is the run-1 book walk: up to 25 contracts at no more than 92 c.
+    let (contracts, decision): (i64, String) = fx
+        .conn
+        .query_row(
+            "SELECT t.contracts, p.decision FROM policy_decisions p JOIN paper_trades t ON t.id = p.trade_id
+             WHERE p.policy = 'P0'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((contracts, decision.as_str()), (25, "buy"));
+}
+
+#[tokio::test]
+async fn review_error_is_per_policy() {
+    let fx = fx().await;
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_paper(&fx, 1).await;
+    mount_rss(&fx).await;
+    // P2's review fails with a 400; the others are unaffected and the candidate is not retried.
+    let seen = mount_sonnet(
+        &fx,
+        Some(v1("no_buy", None)),
+        None,
+        Some(v2("no_buy", 0.50)),
+        None,
+    )
+    .await;
+
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    assert_eq!(
+        decisions(&fx.conn),
+        vec![
+            d("P0", "no_buy", "sonnet_no_buy"),
+            d("P1", "buy", "ok"),
+            d("P2", "no_buy", "review_error"),
+            d("P3", "no_buy", "sonnet_no_buy"),
+        ]
+    );
+    assert_eq!(kinds(&seen), vec!["P0", "P2", "P3"]);
+    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=1".into())));
 }
 
 #[tokio::test]
@@ -663,63 +700,6 @@ async fn restart_marks_investigating_failed() {
         .unwrap();
     assert_eq!(other, "queued", "queued candidates are left alone");
     assert_eq!(recover_on_boot(&fx.conn, &fx.log).unwrap(), 0);
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn trail_reconstructable() {
-    let fx = fx().await;
-    mount_all(
-        &fx,
-        not_relevant(),
-        Some(sonnet("buy", "yes", Some("M-1"), false)),
-        1,
-    )
-    .await;
-    assert_eq!(run(&fx).await, FinalStatus::Bought);
-
-    // One query from the candidate through every stage to the trade, each stage linked by its keys.
-    let row: (i64, i64, i64, i64, i64, i64, i64, i64, i64) = fx
-        .conn
-        .query_row(
-            "SELECT COUNT(DISTINCT p.id), COUNT(DISTINCT lp.id), COUNT(DISTINCT s.id), COUNT(DISTINCT a.id),
-                    COUNT(DISTINCT hv.id), COUNT(DISTINCT lh.id), COUNT(DISTINCT r.id), COUNT(DISTINCT lr.id),
-                    COUNT(DISTINCT t.id)
-             FROM candidates c
-             JOIN phrases p ON p.candidate_id = c.id AND p.accepted = 1
-             JOIN llm_calls lp ON lp.id = p.llm_call_id AND lp.role = 'phrases'
-             JOIN searches s ON s.candidate_id = c.id
-             JOIN articles a ON a.candidate_id = c.id AND a.decision = 'kept'
-             JOIN haiku_verdicts hv ON hv.article_id = a.id AND hv.candidate_id = c.id
-             JOIN llm_calls lh ON lh.id = hv.llm_call_id AND lh.role = 'haiku_verdict'
-             JOIN sonnet_reviews r ON r.candidate_id = c.id
-             JOIN llm_calls lr ON lr.id = r.llm_call_id AND lr.role = 'sonnet_review'
-             JOIN paper_trades t ON t.candidate_id = c.id
-             WHERE c.id = ?1",
-            [CAND],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                ))
-            },
-        )
-        .unwrap();
-    // 50 phrases from one call, 10 RSS queries, 1 kept article, 1 verdict, 1 review, 1 trade.
-    assert_eq!(row, (50, 1, 10, 1, 1, 1, 1, 1, 1));
-    assert!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(*) FROM events WHERE candidate_id = 1"
-        ) >= 4
-    );
 }
 
 #[tokio::test]
@@ -772,468 +752,9 @@ async fn transient_error_requeues_with_backoff_then_fails() {
         ),
         4
     );
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn retry_reuses_phrases_and_verdicts() {
-    let fx = fx().await;
-    // First attempt: everything works up to the review, then Kalshi fails (start and after-collect reads work).
-    mount_phrases(&fx).await;
-    mount_verdict(&fx, not_relevant()).await;
-    mount_sonnet(&fx, None).await;
-    mount_markets(&fx, 60.0, 64.0, Some(2)).await;
-    Mock::given(method("GET"))
-        .and(path("/markets"))
-        .respond_with(ResponseTemplate::new(503))
-        .mount(&fx.srv)
-        .await;
-    mount_news(&fx).await;
-    assert_eq!(run(&fx).await, FinalStatus::Requeued);
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM haiku_verdicts"), 1);
-
-    // Second attempt: no new phrase or Haiku calls are allowed.
-    fx.srv.reset().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .and(body_string_contains("claude-haiku-5-5"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount(&fx.srv)
-        .await;
-    mount_sonnet(&fx, Some(sonnet("buy", "yes", Some("M-1"), false))).await;
-    mount_markets(&fx, 60.0, 64.0, None).await;
-    mount_paper(&fx, 1).await;
-    mount_news(&fx).await;
-    assert_eq!(run(&fx).await, FinalStatus::Bought);
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM phrases"), 50);
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM haiku_verdicts"), 1);
     assert_eq!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(*) FROM events WHERE kind = 'phrases_reused'"
-        ),
-        1
-    );
-    assert_eq!(
-        transitions(&fx.conn)
-            .into_iter()
-            .map(|(_, to, _)| to)
-            .collect::<Vec<_>>(),
-        vec!["investigating", "queued", "investigating", "bought"]
-    );
-}
-
-/// First attempt: reviewed ("buy" on M-1, no relevant article), then Kalshi fails before the buy.
-async fn attempt_reviewed_then_kalshi_fails(fx: &Fx) {
-    mount_phrases(fx).await;
-    mount_verdict(fx, not_relevant()).await;
-    mount_sonnet(fx, Some(sonnet("buy", "yes", Some("M-1"), false))).await;
-    // Start, after-collect and before-review reads work; the before-buy read fails.
-    mount_markets(fx, 60.0, 64.0, Some(3)).await;
-    Mock::given(method("GET"))
-        .and(path("/markets"))
-        .respond_with(ResponseTemplate::new(503))
-        .mount(&fx.srv)
-        .await;
-    mount_news(fx).await;
-    assert_eq!(run(fx).await, FinalStatus::Requeued);
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM sonnet_reviews"), 1);
-    fx.srv.reset().await;
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn retry_with_new_evidence_asks_sonnet_again() {
-    let fx = fx().await;
-    attempt_reviewed_then_kalshi_fails(&fx).await;
-
-    // Second attempt finds a new relevant (not explaining) article: Haiku judges only it, and Sonnet must
-    // see it (the first review is not reused).
-    mount_verdict(
-        &fx,
-        json!({"relevant": true, "points_to": "yes", "strength": 1, "explains_move": false,
-               "quote": "weighing their options for December", "reason": "background only"}),
-    )
-    .await;
-    mount_sonnet(&fx, Some(sonnet("buy", "yes", Some("M-1"), false))).await;
-    mount_markets(&fx, 60.0, 64.0, None).await;
-    mount_paper(&fx, 1).await;
-    mount_news_with(&fx, true).await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Bought);
-    assert_eq!(
-        count(&fx.conn, "SELECT COUNT(*) FROM sonnet_reviews"),
-        2,
-        "Sonnet asked twice in all"
-    );
-    assert_eq!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(DISTINCT evidence_fp) FROM sonnet_reviews"
-        ),
-        2
-    );
-    assert_eq!(
-        count(&fx.conn, "SELECT COUNT(*) FROM haiku_verdicts"),
-        2,
-        "a1 not judged again"
-    );
-    assert_eq!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(*) FROM events WHERE kind = 'review_reused'"
-        ),
-        0
-    );
-    // The decision is recorded on the review it came from (the newest).
-    assert_eq!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(*) FROM sonnet_reviews WHERE final_reason = 'ok'
-             AND id = (SELECT MAX(id) FROM sonnet_reviews)"
-        ),
-        1
-    );
-    assert!(sonnet_request_last(&fx.conn).contains("weighing their options for December"));
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn retry_with_unchanged_evidence_reuses_the_review() {
-    let fx = fx().await;
-    attempt_reviewed_then_kalshi_fails(&fx).await;
-
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .named("no LLM call at all")
-        .mount(&fx.srv)
-        .await;
-    mount_markets(&fx, 60.0, 64.0, None).await;
-    mount_paper(&fx, 1).await;
-    mount_news(&fx).await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Bought);
-    assert_eq!(
-        count(&fx.conn, "SELECT COUNT(*) FROM sonnet_reviews"),
-        1,
-        "Sonnet asked once in all"
-    );
-    assert_eq!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(*) FROM events WHERE kind = 'review_reused'"
-        ),
-        1
-    );
-    assert_eq!(count(&fx.conn, "SELECT final_buy FROM sonnet_reviews"), 1);
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn late_review_still_shows_the_move_start_bar() {
-    let fx = fx().await;
-    // Exactly 20 minutes after creation (not yet stale), 50 minutes after the move started.
-    fx.clock.store(CREATED + 20 * 60, Ordering::SeqCst);
-    mount_all(
-        &fx,
-        not_relevant(),
-        Some(sonnet("no_buy", "yes", None, false)),
+        count(&fx.conn, "SELECT COUNT(*) FROM policy_decisions"),
         0,
-    )
-    .await;
-
-    assert_eq!(run(&fx).await, FinalStatus::NoBuy);
-    let req = sonnet_request(&fx.conn);
-    assert!(
-        req.contains(&format!("\\\"ts\\\": {MOVE_START}")),
-        "move-start bar shown"
+        "no policy decided on a failed fetch"
     );
-    assert!(req.contains("\\\"minute\\\": 0,"));
-}
-
-#[tokio::test]
-async fn stale_when_no_move_price_reverses() {
-    let fx = fx().await;
-    // A NO move: M-1 fell from 60 to 40.
-    fx.conn
-        .execute(
-            "UPDATE candidates SET direction = 'no', from_c = 60, best_to_c = 40",
-            [],
-        )
-        .unwrap();
-    fx.conn
-        .execute(
-            "UPDATE candidate_markets SET score_json = ?1 WHERE ticker = 'M-1'",
-            [
-                json!({"ticker": "M-1", "total": 92.0, "from_c": 60, "to_c": 40, "window_min": 30,
-                    "direction": "no", "move_start_ts": MOVE_START})
-                .to_string(),
-            ],
-        )
-        .unwrap();
-    mount_phrases(&fx).await;
-    mount_verdict(&fx, not_relevant()).await;
-    mount_sonnet(&fx, None).await;
-    // Mid 40 at the start and after collecting, back up to 61 (at or past 60 against a NO move) by the review.
-    mount_markets(&fx, 38.0, 42.0, Some(2)).await;
-    mount_markets(&fx, 60.0, 62.0, None).await;
-    mount_paper(&fx, 0).await;
-    mount_news(&fx).await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Stale);
-    assert_eq!(
-        status(&fx.conn),
-        ("stale".into(), Some("price_reversed".into()))
-    );
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn explained_path_with_sonnet_agreeing() {
-    let fx = fx().await;
-    mount_all(
-        &fx,
-        explains(),
-        Some(sonnet("no_buy", "yes", None, false)),
-        0,
-    )
-    .await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Explained);
-    assert_eq!(
-        status(&fx.conn),
-        ("explained".into(), Some("explained_path".into()))
-    );
-    assert_eq!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(*) FROM events WHERE kind = 'sonnet_disagrees'"
-        ),
-        0
-    );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn no_buy_after_the_run_ended() {
-    let fx = fx().await;
-    // The run window closed one second before the investigation reaches the buy.
-    fx.conn
-        .execute(
-            "UPDATE kv SET value = ?1 WHERE key = 'run_end_ts'",
-            [(NOW - 1).to_string()],
-        )
-        .unwrap();
-    mount_all(
-        &fx,
-        not_relevant(),
-        Some(sonnet("buy", "yes", Some("M-1"), false)),
-        0,
-    )
-    .await;
-    assert_eq!(run(&fx).await, FinalStatus::NoBuy);
-    assert_eq!(
-        status(&fx.conn),
-        ("no_buy".into(), Some("run_ended".into()))
-    );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn paper_refusal_ends_no_buy_with_its_reason() {
-    let fx = fx().await;
-    mount_phrases(&fx).await;
-    mount_verdict(&fx, not_relevant()).await;
-    mount_sonnet(&fx, Some(sonnet("buy", "yes", Some("M-1"), false))).await;
-    mount_markets(&fx, 60.0, 64.0, None).await;
-    // Only a no bid of 5 cents: a yes ask of 95, above the 92 cent limit.
-    mount_paper_book(&fx, json!([["0.0500", "100.00"]]), 1).await;
-    mount_news(&fx).await;
-
-    assert_eq!(run(&fx).await, FinalStatus::NoBuy);
-    assert_eq!(
-        status(&fx.conn),
-        ("no_buy".into(), Some("paper_no_liquidity".into()))
-    );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn bad_ticker_blocks_buy() {
-    let fx = fx().await;
-    mount_all(
-        &fx,
-        not_relevant(),
-        Some(sonnet("buy", "yes", Some("OTHER-1"), false)),
-        0,
-    )
-    .await;
-
-    assert_eq!(run(&fx).await, FinalStatus::NoBuy);
-    assert_eq!(
-        status(&fx.conn),
-        ("no_buy".into(), Some("bad_ticker".into()))
-    );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
-}
-
-/// Moves the fake clock to `to` while serving the article page.
-struct SlowArticle {
-    clock: Arc<AtomicI64>,
-    to: i64,
-}
-
-impl Respond for SlowArticle {
-    fn respond(&self, _: &Request) -> ResponseTemplate {
-        self.clock.store(self.to, Ordering::SeqCst);
-        ResponseTemplate::new(200).set_body_raw(OG, "text/html; charset=utf-8")
-    }
-}
-
-#[tokio::test]
-async fn stale_after_collect_skips_the_haiku_spend() {
-    let fx = fx().await;
-    // Fetching the article takes the clock past 20 minutes since creation. This mock is mounted first, so
-    // it answers /a1 instead of the plain one from mount_news.
-    Mock::given(method("GET"))
-        .and(path("/a1"))
-        .respond_with(SlowArticle {
-            clock: fx.clock.clone(),
-            to: CREATED + 21 * 60,
-        })
-        .mount(&fx.srv)
-        .await;
-    mount_phrases(&fx).await;
-    // Haiku and Sonnet must not be called.
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .and(body_string_contains("You check whether one news article"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount(&fx.srv)
-        .await;
-    mount_sonnet(&fx, None).await;
-    mount_markets(&fx, 60.0, 64.0, None).await;
-    mount_paper(&fx, 0).await;
-    mount_news(&fx).await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Stale);
-    assert_eq!(
-        status(&fx.conn),
-        ("stale".into(), Some("elapsed_20min".into()))
-    );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM haiku_verdicts"), 0);
-    assert_eq!(last_state(&fx.conn)["detail"]["stage"], "after_collect");
-}
-
-#[test]
-fn evidence_degraded_rule() {
-    use informed_pit::investigate::evidence_degraded;
-    // Haiku errors: more than 25 % of kept articles.
-    assert_eq!(evidence_degraded(4, 1, 5, 0, false), None, "exactly 25 %");
-    assert_eq!(evidence_degraded(4, 2, 5, 0, false), Some("haiku_errors"));
-    assert_eq!(evidence_degraded(0, 0, 5, 0, false), None, "nothing kept");
-    // News search: more RSS failures than successes, and no NewsAPI.ai fallback succeeded.
-    assert_eq!(
-        evidence_degraded(1, 0, 2, 2, false),
-        None,
-        "a tie is not degraded"
-    );
-    assert_eq!(evidence_degraded(1, 0, 1, 3, false), Some("news_search"));
-    assert_eq!(
-        evidence_degraded(1, 0, 1, 3, true),
-        None,
-        "fallback rescued it"
-    );
-    assert_eq!(evidence_degraded(0, 0, 0, 4, false), Some("news_search"));
-}
-
-/// Payload of the candidate's last `candidate_state` event.
-fn last_state(conn: &Connection) -> Value {
-    let p: String = conn
-        .query_row(
-            "SELECT payload FROM events WHERE kind = 'candidate_state' ORDER BY id DESC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    serde_json::from_str(&p).unwrap()
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn rss_outage_without_fallback_is_no_buy_and_skips_sonnet() {
-    let fx = fx().await;
-    mount_phrases(&fx).await;
-    mount_sonnet(&fx, None).await;
-    mount_markets(&fx, 60.0, 64.0, None).await;
-    mount_paper(&fx, 0).await;
-    Mock::given(method("GET"))
-        .and(path("/news/search"))
-        .respond_with(ResponseTemplate::new(503))
-        .mount(&fx.srv)
-        .await;
-
-    assert_eq!(run(&fx).await, FinalStatus::NoBuy);
-    assert_eq!(
-        status(&fx.conn),
-        ("no_buy".into(), Some("evidence_degraded".into()))
-    );
-    let v = last_state(&fx.conn);
-    assert_eq!(v["detail"]["degraded"], "news_search");
-    assert_eq!(v["detail"]["rss_ok"], 0);
-    assert!(v["detail"]["rss_failed"].as_u64().unwrap() > 0);
-    assert_eq!(v["detail"]["fallback_ok"], false);
-    // The coverage numbers are in the haiku_branch event too.
-    let b: String = fx
-        .conn
-        .query_row(
-            "SELECT payload FROM events WHERE kind = 'haiku_branch'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let b: Value = serde_json::from_str(&b).unwrap();
-    assert_eq!(
-        (b["rss_ok"].clone(), b["fallback_ok"].clone()),
-        (json!(0), json!(false))
-    );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM sonnet_reviews"), 0);
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
-}
-
-#[tokio::test]
-#[ignore = "run-1 statuses; investigator rewritten in Task 9"]
-async fn haiku_errors_over_a_quarter_is_no_buy_and_skips_sonnet() {
-    let fx = fx().await;
-    mount_phrases(&fx).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .and(body_string_contains("You check whether one news article"))
-        .respond_with(ResponseTemplate::new(400).set_body_json(
-            json!({"type":"error","error":{"type":"invalid_request_error","message":"nope"}}),
-        ))
-        .mount(&fx.srv)
-        .await;
-    mount_sonnet(&fx, None).await;
-    mount_markets(&fx, 60.0, 64.0, None).await;
-    mount_paper(&fx, 0).await;
-    mount_news(&fx).await;
-
-    assert_eq!(run(&fx).await, FinalStatus::NoBuy);
-    assert_eq!(
-        status(&fx.conn),
-        ("no_buy".into(), Some("evidence_degraded".into()))
-    );
-    let v = last_state(&fx.conn);
-    assert_eq!(v["detail"]["degraded"], "haiku_errors");
-    assert_eq!(v["detail"]["kept"], 1);
-    assert_eq!(v["detail"]["haiku_errors"], 1);
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM sonnet_reviews"), 0);
 }
