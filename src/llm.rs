@@ -1,7 +1,8 @@
 //! Anthropic Messages client for every Haiku and Sonnet call (phrases, per-article verdicts, Sonnet review).
 //!
 //! Plain calls ask for JSON through `output_config.format`; calls with server tools (web search / fetch,
-//! [`Llm::tool_json_call`]) cannot, so the answer is the last text block, parsed as JSON. All calls go through [`Http::send`] (retries, request log) and
+//! [`Llm::tool_json_call`]) cannot, so the answer is the text after the last tool block (citations split it into
+//! several text blocks; they are joined), parsed as JSON. All calls go through [`Http::send`] (retries, request log) and
 //! through the spend governor: before each call an estimate is reserved and the call is refused when the UTC-day
 //! spend or the run spend plus that estimate would pass its cap; after the call the real cost from `usage` and
 //! the model that actually served it is written to `llm_calls`. The API key is only ever a request header; the
@@ -47,6 +48,9 @@ pub struct CallOpts {
     pub effort: Option<&'static str>,
     /// Searches the governor reserves per request (the sum of the search tools' `max_uses`).
     pub search_max_uses: u32,
+    /// Unix seconds after which no resume (`pause_turn`) and no bad-JSON retry is started: the call ends with
+    /// [`LlmError::Deadline`] instead. The first request is always sent. `None` = no deadline.
+    pub deadline_ts: Option<i64>,
 }
 
 /// Input tokens one web search's results are assumed to add to the request (reservation estimate only).
@@ -204,6 +208,8 @@ pub enum LlmError {
     Http(String),
     /// Reading or writing `llm_calls` failed.
     Db(String),
+    /// [`CallOpts::deadline_ts`] passed before a resume or retry could start.
+    Deadline,
 }
 
 impl fmt::Display for LlmError {
@@ -223,6 +229,9 @@ impl fmt::Display for LlmError {
             }
             LlmError::Http(m) => write!(f, "anthropic request failed: {m}"),
             LlmError::Db(m) => write!(f, "llm_calls database error: {m}"),
+            LlmError::Deadline => {
+                write!(f, "candidate deadline passed before the tool loop finished")
+            }
         }
     }
 }
@@ -464,10 +473,39 @@ impl<'a> Llm<'a> {
         .await
     }
 
-    /// A call with server tools (web search / fetch): the server runs the tool loop, the answer is the last
-    /// text block parsed as JSON (no `output_config.format` is possible with tools). A `pause_turn` is resumed
+    /// [`Llm::json_call`] with explicit [`CallOpts`] (effort, deadline); `opts.tools` must be empty (a schema
+    /// cannot be combined with server tools; use [`Llm::tool_json_call`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn json_call_with_opts(
+        &self,
+        model: Model,
+        role: &'static str,
+        candidate_id: Option<i64>,
+        system: &str,
+        user: &str,
+        schema: Value,
+        max_tokens: u32,
+        opts: &CallOpts,
+    ) -> Result<(Value, CallMeta), LlmError> {
+        self.call_with_retry(
+            model,
+            role,
+            candidate_id,
+            system,
+            user,
+            Some(&schema),
+            max_tokens,
+            opts,
+        )
+        .await
+    }
+
+    /// A call with server tools (web search / fetch): the server runs the tool loop, the answer is the text
+    /// after the last tool block (all text blocks joined, a code fence stripped, the outermost `{...}`) parsed
+    /// as JSON (no `output_config.format` is possible with tools). A `pause_turn` is resumed
     /// up to three times, each HTTP request being its own governed `llm_calls` row. Bad JSON is retried once
-    /// as a fresh call (no resume history).
+    /// as a fresh call (no resume history). Neither a resume nor the retry starts once `opts.deadline_ts` has
+    /// passed ([`LlmError::Deadline`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn tool_json_call(
         &self,
@@ -518,6 +556,7 @@ impl<'a> Llm<'a> {
             .await;
         match first {
             Err(LlmError::BadJson(why)) => {
+                deadline_check(opts, candidate_id, role, "retry", self.log)?;
                 self.log.log(
                     "llm_retry",
                     candidate_id,
@@ -560,6 +599,9 @@ impl<'a> Llm<'a> {
         let mut cost = 0.0;
         let mut latency_ms = 0;
         for resume_index in 0..=MAX_RESUMES {
+            if resume_index > 0 {
+                deadline_check(opts, candidate_id, role, "resume", self.log)?;
+            }
             let mut body = base.clone();
             let mut prior_chars = 0;
             if !assistant.is_empty() {
@@ -750,7 +792,7 @@ impl<'a> Llm<'a> {
         rec.cost_usd = cost;
         rec.search_count = searches;
 
-        let reply = interpret(&parsed);
+        let reply = interpret(&parsed, !opts.tools.is_empty());
         let (status, error): (&str, Option<String>) = match &reply {
             Reply::Json(_) => ("ok", None),
             Reply::Refusal(cat) => ("refusal", Some(cat.clone())),
@@ -870,8 +912,78 @@ struct ApiResponse {
     model: Option<String>,
 }
 
-/// Turn a 200 response into the JSON asked for, or the reason it is not usable.
-fn interpret(r: &ApiResponse) -> Reply {
+/// `Err(Deadline)` (with an `llm_deadline` log line) when `opts.deadline_ts` has passed; `step` is what would
+/// have started (`resume` or `retry`).
+fn deadline_check(
+    opts: &CallOpts,
+    candidate_id: Option<i64>,
+    role: &str,
+    step: &str,
+    log: &EventLog,
+) -> Result<(), LlmError> {
+    let Some(deadline) = opts.deadline_ts else {
+        return Ok(());
+    };
+    let now = Utc::now().timestamp();
+    if now >= deadline {
+        log.log(
+            "llm_deadline",
+            candidate_id,
+            json!({"role": role, "step": step, "deadline_ts": deadline, "now": now}),
+        );
+        return Err(LlmError::Deadline);
+    }
+    Ok(())
+}
+
+fn block_type(b: &Value) -> Option<&str> {
+    b.get("type").and_then(Value::as_str)
+}
+
+/// The answer text of a server-tool call: every `text` block after the last `server_tool_use` /
+/// `web_search_tool_result` / `web_fetch_tool_result` block (all text blocks when there is none), joined.
+/// Citations split one answer into several text blocks. `None` when there is no such text block.
+pub fn tool_answer_text(content: &[Value]) -> Option<String> {
+    const TOOL_BLOCKS: [&str; 3] = [
+        "server_tool_use",
+        "web_search_tool_result",
+        "web_fetch_tool_result",
+    ];
+    let start = content
+        .iter()
+        .rposition(|b| block_type(b).is_some_and(|t| TOOL_BLOCKS.contains(&t)))
+        .map_or(0, |i| i + 1);
+    let texts: Vec<&str> = content[start..]
+        .iter()
+        .filter(|b| block_type(b) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect();
+    (!texts.is_empty()).then(|| texts.concat())
+}
+
+/// Parse a tool call's answer text: strip a leading/trailing ``` fence (optionally ```json), then parse from the
+/// first `{` to the last `}`.
+pub fn parse_tool_answer(text: &str) -> Result<Value, String> {
+    let mut t = text.trim();
+    if let Some(rest) = t.strip_prefix("```") {
+        t = rest.strip_prefix("json").unwrap_or(rest);
+    }
+    if let Some(rest) = t.trim_end().strip_suffix("```") {
+        t = rest;
+    }
+    let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) else {
+        return Err("no JSON object in the answer text".into());
+    };
+    if b < a {
+        return Err("no JSON object in the answer text".into());
+    }
+    serde_json::from_str::<Value>(&t[a..=b]).map_err(|e| e.to_string())
+}
+
+/// Turn a 200 response into the JSON asked for, or the reason it is not usable. `tools` = the call declared
+/// server tools: the answer is [`tool_answer_text`] parsed by [`parse_tool_answer`]; otherwise it is the last
+/// text block, parsed as is.
+fn interpret(r: &ApiResponse, tools: bool) -> Reply {
     match r.stop_reason.as_deref() {
         Some("refusal") => {
             let category = r
@@ -886,8 +998,16 @@ fn interpret(r: &ApiResponse) -> Reply {
         Some("pause_turn") => return Reply::Paused(r.content.clone()),
         _ => {}
     }
-    // Thinking blocks and (with server tools) narration, tool-use and tool-result blocks can precede the
-    // answer: the answer is the last text block.
+    if tools {
+        return match tool_answer_text(&r.content) {
+            None => Reply::BadJson("no text block in reply".into()),
+            Some(t) => match parse_tool_answer(&t) {
+                Ok(v) => Reply::Json(v),
+                Err(e) => Reply::BadJson(e),
+            },
+        };
+    }
+    // Thinking blocks can precede the answer: the answer is the last text block.
     let text = r
         .content
         .iter()

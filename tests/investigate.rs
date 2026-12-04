@@ -397,6 +397,10 @@ async fn four_policies_decide_and_only_two_buy() {
         ]
     );
     assert_eq!(kinds(&seen), vec!["P0", "P2", "P3"]);
+    // P1 needs no review and decides first (policy::RUN_ORDER = P1, P0, P2, P3).
+    let (p1, p0) = (row_of(&fx.conn, "P1"), row_of(&fx.conn, "P0"));
+    assert!(p1.1 <= p0.1, "P1 ts {} after P0 ts {}", p1.1, p0.1);
+    assert!(p1.0 < p0.0, "P1's row is written before P0's");
     assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=2".into())));
     assert_eq!(
         transitions(&fx.conn),
@@ -902,7 +906,7 @@ fn row_of(conn: &Connection, policy: &str) -> RowKey {
 #[tokio::test]
 async fn retry_resumes_without_duplicate_rows_or_trades() {
     let fx = fx().await;
-    // /markets reads: the start (P0's snapshot), after P0's review, P1, P2; the fifth (after P2's review) fails.
+    // /markets reads: the start (P1's snapshot), P0, after P0's review, P2; the fifth (after P2's review) fails.
     mount_markets_with(&fx, Some((60.0, 64.0)), (44.0, 46.0), Some(4)).await;
     Mock::given(method("GET"))
         .and(path("/markets"))
@@ -1007,4 +1011,143 @@ async fn existing_trade_is_not_filled_again() {
     let p1 = row_of(&fx.conn, "P1");
     assert_eq!((p1.2.as_str(), p1.4), ("buy", trade));
     assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 2);
+}
+
+#[tokio::test]
+async fn review_past_the_deadline_is_stale_not_retried() {
+    let fx = fx().await;
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_paper(&fx, 2).await;
+    mount_rss(&fx).await;
+    // P3's answer is not JSON. Its bad-JSON retry would start after the candidate's deadline (created_ts + 20 min
+    // is long past on the wall clock the LLM client reads), so it is not sent.
+    let seen = mount_sonnet(
+        &fx,
+        Some(v1("no_buy", None)),
+        Some(v2("buy", 0.80)),
+        Some(json!("searching, no answer")),
+        None,
+    )
+    .await;
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    assert_eq!(kinds(&seen), vec!["P0", "P2", "P3"], "one P3 request only");
+    assert_eq!(
+        decisions(&fx.conn),
+        vec![
+            d("P0", "no_buy", "sonnet_no_buy"),
+            d("P1", "buy", "ok"),
+            d("P2", "buy", "ok"),
+            d("P3", "no_buy", "stale"),
+        ]
+    );
+    let detail: String = fx
+        .conn
+        .query_row(
+            "SELECT detail_json FROM policy_decisions WHERE policy = 'P3'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let detail: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["stage"], "review_deadline", "{detail}");
+}
+
+/// Spec section 10, steady state: a move that keeps scoring (the same event and direction three times over three
+/// minutes) is one candidate with three label passes, at most three Sonnet reviews (P0, P2, P3) and one decision
+/// row per policy.
+#[tokio::test]
+async fn a_repeating_move_is_one_candidate_three_labels_four_decisions() {
+    use informed_pit::candidates::{on_score, Outcome};
+    use informed_pit::features::OrderFlow;
+    use informed_pit::kalshi::Side;
+    use informed_pit::score::Score;
+
+    let fx = fx().await;
+    // Start from an empty candidate table: the move creates its own candidate.
+    fx.conn
+        .execute_batch("DELETE FROM candidate_markets; DELETE FROM candidates;")
+        .unwrap();
+    let flow = OrderFlow {
+        max_print: 50,
+        n_prints: 12,
+        top_share: 0.3,
+    };
+    let mut ids = Vec::new();
+    for (i, to_c) in [(0i64, 60u32), (1, 61), (2, 62)] {
+        let now = CREATED + i * 60;
+        let s = Score {
+            total: 92.0,
+            move_pts: 23.0,
+            volume_pts: 23.0,
+            onesided_pts: 23.0,
+            quiet_pts: 23.0,
+            window_min: 30,
+            move_start_ts: MOVE_START,
+            direction: Side::Yes,
+            from_c: 40,
+            to_c,
+            move_z: 5.0,
+            vol_ratio: 4.0,
+            onesided: 0.7,
+            quiet_ratio: 0.4,
+            window_trades: 12,
+        };
+        let out = on_score(
+            &fx.conn, &fx.log, "M-1", "EV", "news", &s, &flow, now, 80.0, 50,
+        )
+        .unwrap();
+        ids.push(out);
+    }
+    let Outcome::NewCandidate(id) = ids[0] else {
+        panic!("first score creates the candidate: {:?}", ids[0])
+    };
+    assert_eq!(id, CAND);
+    assert!(
+        ids[1..]
+            .iter()
+            .all(|o| !matches!(o, Outcome::NewCandidate(_))),
+        "{ids:?}"
+    );
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM candidates"), 1);
+    assert_eq!(
+        count(
+            &fx.conn,
+            "SELECT COUNT(*) FROM labels WHERE candidate_id = 1"
+        ),
+        3
+    );
+
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_paper(&fx, 2).await;
+    mount_rss(&fx).await;
+    let seen = mount_sonnet(
+        &fx,
+        Some(v1("no_buy", None)),
+        Some(v2("buy", 0.80)),
+        Some(v2("no_buy", 0.50)),
+        None,
+    )
+    .await;
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    assert!(kinds(&seen).len() <= 3, "{:?}", kinds(&seen));
+    assert_eq!(
+        count(
+            &fx.conn,
+            "SELECT COUNT(*) FROM llm_calls WHERE role LIKE 'sonnet_review%'"
+        ),
+        kinds(&seen).len() as i64
+    );
+    assert_eq!(
+        count(&fx.conn, "SELECT COUNT(*) FROM sonnet_reviews"),
+        kinds(&seen).len() as i64
+    );
+    assert_eq!(
+        count(
+            &fx.conn,
+            "SELECT COUNT(*) FROM policy_decisions WHERE candidate_id = 1"
+        ),
+        4
+    );
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM labels"), 3);
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM candidates"), 1);
 }

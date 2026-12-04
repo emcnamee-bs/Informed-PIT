@@ -8,7 +8,7 @@ use informed_pit::kalshi::Client;
 use informed_pit::llm::{
     web_fetch_tool, web_search_tool, CallMeta, CallOpts, Llm, Model, ANTHROPIC_BASE,
 };
-use informed_pit::{analysis, config, db, report, run, status, universe};
+use informed_pit::{analysis, config, db, report, review, run, status, universe};
 
 #[derive(Parser)]
 #[command(
@@ -79,6 +79,19 @@ enum Command {
     /// the model served, tokens, searches billed, cost and latency, and ends with the total searches billed
     /// (expected 2) and the spend. Costs about 3 cents and counts against today's and the run's caps.
     LlmSmoke,
+    /// One live P3 search review (needs ANTHROPIC_API_KEY) of TICKER with a synthetic move: the real
+    /// SYSTEM_PROMPT_V2_SEARCH and user prompt, the same tools and limits as the service, on a 10 c rise to the
+    /// current mid over 5 minutes that started 5 minutes ago. Writes only its `llm_calls` row(s), no review row.
+    /// Prints the model served, tokens, searches billed, cost, latency, the number of text blocks in the final
+    /// reply, whether the JSON parsed, and the decision, probability and explaining-source count. Costs roughly
+    /// 10-50 cents and counts against the caps: run it before `start --confirm` to size the search limits.
+    ReviewSmoke {
+        /// Kalshi market ticker (an open market with a quote).
+        ticker: String,
+        /// Universe rules file (for the series tag).
+        #[arg(long, default_value = "config/universe.toml")]
+        rules: PathBuf,
+    },
     /// One live Bing News RSS search for QUERY (no key needed). Prints the hit count and the newest and
     /// oldest hit age.
     NewsSmoke {
@@ -102,6 +115,7 @@ async fn main() -> Result<()> {
         Command::Backup => backup_cmd(),
         Command::Universe { dry_run, rules } => universe_cmd(dry_run, &rules).await,
         Command::LlmSmoke => llm_smoke_cmd().await,
+        Command::ReviewSmoke { ticker, rules } => review_smoke_cmd(&ticker, &rules).await,
         Command::NewsSmoke { query } => news_smoke_cmd(&query).await,
     }
 }
@@ -288,11 +302,13 @@ async fn llm_smoke_cmd() -> Result<()> {
         tools: vec![web_search_tool(1), web_fetch_tool(1, 4_000)],
         effort: Some("low"),
         search_max_uses: 1,
+        deadline_ts: None,
     };
     let haiku_opts = CallOpts {
         tools: vec![web_search_tool(1)],
         effort: None,
         search_max_uses: 1,
+        deadline_ts: None,
     };
     for (label, model, max_tokens, opts) in [
         ("search+fetch", Model::Sonnet, 2_000, &sonnet_opts),
@@ -312,6 +328,122 @@ async fn llm_smoke_cmd() -> Result<()> {
         informed_pit::llm::spend_run(&conn)
     );
     Ok(())
+}
+
+/// `review-smoke`: see the command's doc. Costs roughly 10-50 cents; run it before `start --confirm` to size
+/// the search limits (`max_uses`, `max_content_tokens`).
+async fn review_smoke_cmd(ticker: &str, rules_path: &std::path::Path) -> Result<()> {
+    let settings = config::Settings::from_env();
+    anyhow::ensure!(
+        settings.anthropic_key.is_some(),
+        "ANTHROPIC_API_KEY is not set (put it in ~/.config/informed-pit/env)"
+    );
+    let rules_path = resolve_rules(rules_path);
+    let rules = universe::UniverseRules::load(&rules_path)
+        .with_context(|| format!("load {}", rules_path.display()))?;
+    let conn = open_db(&settings)?;
+    let log = EventLog::new(&settings.data_dir);
+    let http = Http::new(EventLog::new(&settings.data_dir));
+    let client = Client::new(&http);
+    let market = client
+        .get_market(ticker)
+        .await
+        .with_context(|| format!("market {ticker}"))?;
+    let mid = informed_pit::watcher::mid_c(market.yes_bid_c, market.yes_ask_c, market.last_c)
+        .with_context(|| format!("{ticker} has no quote"))?;
+    let mid_c = (mid.round() as i64).clamp(1, 99) as u32;
+    let from_c = (mid_c as i64 - 10).clamp(1, 99) as u32;
+    let category = client
+        .get_event_category(&conn, &market.event_ticker)
+        .await
+        .unwrap_or(None);
+    let series_tag = universe::tag_for(&rules, &market.series_ticker, category.as_deref());
+    let now = now();
+    let input = review::ReviewInputV2 {
+        direction: informed_pit::kalshi::Side::Yes,
+        move_start_ts: now - 300,
+        now,
+        markets: vec![review::ReviewMarket {
+            ticker: market.ticker.clone(),
+            title: market.title.clone(),
+            subtitle: market.subtitle.clone(),
+            rules: market.rules_primary.clone(),
+            from_c,
+            to_c: mid_c,
+            window_min: 5,
+            current_mid_c: Some(mid),
+        }],
+        bars_ticker: market.ticker.clone(),
+        bars: Vec::new(),
+        flow: informed_pit::features::OrderFlow {
+            max_print: 300,
+            n_prints: 5,
+            top_share: 0.5,
+        },
+        series_tag: series_tag.to_string(),
+    };
+    println!(
+        "{ticker}: {} (series tag {series_tag}), synthetic move {from_c} -> {mid_c} c over 5 min",
+        market.title
+    );
+    let llm = Llm::new(&http, &conn, &log, &settings, ANTHROPIC_BASE);
+    let result = llm
+        .tool_json_call(
+            Model::Sonnet,
+            "review_smoke",
+            None,
+            review::SYSTEM_PROMPT_V2_SEARCH,
+            &review::user_prompt_v2(&input),
+            review::SEARCH_MAX_TOKENS,
+            &review::search_call_opts(),
+        )
+        .await;
+    // The final reply is the newest review_smoke row; count its text blocks (citations split the answer).
+    let (calls, last_response): (i64, Option<String>) = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM llm_calls WHERE role = 'review_smoke' AND ts >= ?1),
+                (SELECT response_json FROM llm_calls WHERE role = 'review_smoke' ORDER BY id DESC LIMIT 1)",
+        [now],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let text_blocks = last_response
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .and_then(|v| v["content"].as_array().cloned())
+        .map(|c| c.iter().filter(|b| b["type"] == "text").count())
+        .unwrap_or(0);
+    match result {
+        Ok((value, meta)) => {
+            println!(
+                "served by {}, {} in / {} out tokens, {} searches billed, ${:.4}, {} ms, {} request(s)",
+                meta.model_used,
+                meta.usage.input_tokens,
+                meta.usage.output_tokens,
+                meta.search_count,
+                meta.cost_usd,
+                meta.latency_ms,
+                meta.call_ids.len(),
+            );
+            println!("text blocks in the final reply: {text_blocks}");
+            println!("JSON parsed: yes");
+            let explaining = value["explaining_sources"].as_array().map_or(0, Vec::len);
+            println!(
+                "decision {}, probability {}, explaining_sources {explaining}",
+                value["decision"], value["probability"]
+            );
+            Ok(())
+        }
+        Err(e) => {
+            let spent: f64 = conn.query_row(
+                "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE role = 'review_smoke' AND ts >= ?1",
+                [now],
+                |r| r.get(0),
+            )?;
+            println!("{calls} request(s), ${spent:.4} spent");
+            println!("text blocks in the final reply: {text_blocks}");
+            println!("JSON parsed: no ({e})");
+            Err(anyhow::anyhow!("review smoke failed: {e}"))
+        }
+    }
 }
 
 fn print_smoke_call(label: &str, model: Model, meta: &CallMeta, value: &serde_json::Value) {

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use rusqlite::backup::Backup;
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 /// Allowed values of `candidates.status`.
@@ -16,11 +16,17 @@ pub const CANDIDATE_STATUSES: [&str; 5] = ["queued", "investigating", "decided",
 
 const MIGRATIONS: &[&str] = &[
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
-    SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15,
+    SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16,
 ];
 
 /// The schema version that starts generation 2 (four policies, labels); older databases are run-1 databases.
 const GENERATION_2_VERSION: usize = 14;
+
+/// v16: `labels.timing_model` keeps the model's own timing word; `labels.timing` is computed from
+/// `published_ts` against the move window when the publication time parses.
+const SCHEMA_V16: &str = "
+ALTER TABLE labels ADD COLUMN timing_model TEXT;
+";
 
 /// v15: at most one decision per candidate and policy, enforced (a retried investigation resumes after the
 /// policies that already decided and must never write a second row).
@@ -581,6 +587,10 @@ fn has_run_1_candidates(tx: &Transaction<'_>) -> rusqlite::Result<bool> {
 /// Backups kept by [`backup`] (the newest, by file name).
 pub const BACKUPS_KEPT: usize = 7;
 
+/// A busy or locked source is retried after this pause, at most [`BACKUP_MAX_WAITS`] times (10 s in all).
+const BACKUP_WAIT: Duration = Duration::from_millis(5);
+const BACKUP_MAX_WAITS: u32 = 2_000;
+
 /// Copy the live database into `<dir>/backups/pit-YYYY-MM-DD.db` (UTC date of `now`; the day's file is
 /// replaced) with SQLite's online backup, then delete all but the [`BACKUPS_KEPT`] newest `pit-*.db` files
 /// there. The copy is written under a temporary name and renamed, so a failed backup never damages the
@@ -597,7 +607,23 @@ pub fn backup(conn: &Connection, dir: &Path, now: i64) -> anyhow::Result<PathBuf
     {
         let mut dest = Connection::open(&tmp).with_context(|| format!("open {}", tmp.display()))?;
         let copy = Backup::new(conn, &mut dest)?;
-        copy.run_to_completion(256, Duration::from_millis(5), None)?;
+        // All pages in one step (`-1`): one read transaction, so a concurrent write cannot restart the copy.
+        // rusqlite's `run_to_completion` refuses a non-positive page count, so the step is driven here; a busy or
+        // locked source is retried after a short pause.
+        let mut waits = 0;
+        loop {
+            match copy.step(-1)? {
+                StepResult::Done => break,
+                StepResult::More => {}
+                StepResult::Busy | StepResult::Locked => {
+                    waits += 1;
+                    anyhow::ensure!(waits <= BACKUP_MAX_WAITS, "backup: source stayed busy");
+                    std::thread::sleep(BACKUP_WAIT);
+                }
+                // `StepResult` is non-exhaustive.
+                _ => {}
+            }
+        }
         drop(copy);
         // The copy inherits WAL mode; make it one self-contained file (no -wal/-shm beside it).
         dest.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;

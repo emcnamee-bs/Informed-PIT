@@ -33,6 +33,24 @@ fn why(r: Result<(), Reason>) -> Result<(), String> {
 }
 
 #[test]
+fn nan_side_price_fails_the_prefilter() {
+    assert_eq!(
+        prefilter(&input(f64::NAN, 48, "news", 10)),
+        Err("side_price")
+    );
+}
+
+#[test]
+fn run_order_puts_p1_first_and_all_stays_in_report_order() {
+    use informed_pit::policy::RUN_ORDER;
+    assert_eq!(RUN_ORDER, [Policy::P1, Policy::P0, Policy::P2, Policy::P3]);
+    assert_eq!(
+        Policy::ALL,
+        [Policy::P0, Policy::P1, Policy::P2, Policy::P3]
+    );
+}
+
+#[test]
 fn prefilter_boundaries_inclusive() {
     assert_eq!(prefilter(&input(45.0, 24, "tracker", 10)), Ok(()));
     assert_eq!(prefilter(&input(85.0, 24, "tracker", 10)), Ok(()));

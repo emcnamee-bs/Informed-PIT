@@ -237,9 +237,15 @@ fn labels_counts_by_label_and_pass_status() {
         candidate(c, id, &format!("EV{id}"), "decided", START + 100 * id);
     }
     candidate(c, 99, "EV99", "decided", START - DAY);
+    // Explained at review counts only with a URL-bearing explaining source.
     c.execute(
-        "INSERT INTO sonnet_reviews (candidate_id, ts, decision, kind, explained_by_public_info) VALUES (1, ?1, 'no_buy', 'search', 1)",
-        [START + 150],
+        "INSERT INTO sonnet_reviews (candidate_id, ts, decision, kind, explained_by_public_info, sources_json)
+         VALUES (1, ?1, 'no_buy', 'search', 1, ?2)",
+        params![
+            START + 150,
+            serde_json::json!({"explaining": [{"url": "https://news.example/1", "title": "One"}], "other": []})
+                .to_string()
+        ],
     )
     .unwrap();
     for n in 1..=3 {
@@ -869,6 +875,25 @@ fn search_allowed_false_at_80_percent() {
     assert!(!run::run_cap_hit(c, &f.settings, now + 2 * DAY).unwrap());
     llm_spend(c, 20.0, START + 120);
     assert!(run::run_cap_hit(c, &f.settings, now + 2 * DAY).unwrap());
+}
+
+#[test]
+fn run_cap_hit_counts_the_smallest_label_estimate() {
+    let f = started();
+    let c = &f.conn;
+    let now = START + 3600;
+    assert_eq!(f.settings.run_usd_cap, 100.0);
+    assert_eq!(run::MIN_LABEL_ESTIMATE_USD, 0.05);
+    llm_spend(c, 99.94, START + 60);
+    assert!(
+        !run::run_cap_hit(c, &f.settings, now).unwrap(),
+        "99.94 + 0.05 is under the cap"
+    );
+    llm_spend(c, 0.02, START + 120);
+    assert!(
+        run::run_cap_hit(c, &f.settings, now).unwrap(),
+        "99.96 + 0.05 passes the cap although spend is under it"
+    );
 }
 
 #[test]

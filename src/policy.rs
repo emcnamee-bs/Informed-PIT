@@ -51,7 +51,12 @@ pub enum FillRule {
     Limit,
 }
 
+/// The order the investigator runs the policies in: P1 first (it needs no review, so it decides as soon as the
+/// candidate is loaded, spec section 7), then P0, P2 and P3.
+pub const RUN_ORDER: [Policy; 4] = [Policy::P1, Policy::P0, Policy::P2, Policy::P3];
+
 impl Policy {
+    /// Every policy in reporting order (P0..P3); the investigator runs them in [`RUN_ORDER`].
     pub const ALL: [Policy; 4] = [Policy::P0, Policy::P1, Policy::P2, Policy::P3];
 
     pub fn as_str(self) -> &'static str {
@@ -99,7 +104,8 @@ pub struct PrefilterInput<'a> {
 /// R4 prefilter. Returns the first failing check, in this order:
 /// `side_price`, `closes_too_soon`, `data_feed`, `big_print`.
 pub fn prefilter(i: &PrefilterInput) -> Result<(), &'static str> {
-    if i.side_mid_c < R4_MIN_SIDE_C || i.side_mid_c > R4_MAX_SIDE_C {
+    // `contains` is false for NaN, so a missing price fails here.
+    if !(R4_MIN_SIDE_C..=R4_MAX_SIDE_C).contains(&i.side_mid_c) {
         return Err("side_price");
     }
     if i.close_ts - i.now < R4_MIN_HOURS_TO_CLOSE * 3600 {
@@ -141,7 +147,8 @@ pub fn fixed_risk_contracts(side_mid_c: f64) -> i64 {
     }
 }
 
-/// True when `probability` is at least the limit price (as a fraction) plus `PROB_MARGIN`.
+/// True when `probability` is at least (`>=`) the limit price (as a fraction) plus `PROB_MARGIN`: the spec's
+/// "clears" counts equality as clearing (with [`EPS`] tolerance for float rounding at the boundary).
 pub fn probability_clears(probability: f64, limit_c: u32) -> bool {
     probability >= limit_c as f64 / 100.0 + PROB_MARGIN - EPS
 }

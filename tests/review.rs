@@ -332,7 +332,8 @@ fn outcome_v2_rejects_probability_out_of_range() {
 #[tokio::test]
 async fn review_v2_stores_sources_and_search_count() {
     let server = MockServer::start().await;
-    // Prose before the JSON in an earlier text block is fine: the answer is the last text block.
+    // Prose before the JSON in an earlier text block is fine: the text blocks are joined and the outermost
+    // object is parsed.
     let mut body = reply(&answer().to_string(), 2);
     body["content"] = json!([
         {"type": "text", "text": "Let me search."},
@@ -396,4 +397,53 @@ async fn review_v2_stores_sources_and_search_count() {
     assert_eq!(row.8, call_id);
     let detail: Value = serde_json::from_str(&row.9).unwrap();
     assert_eq!(detail, answer());
+}
+
+#[test]
+fn outcome_v2_explained_needs_a_source_url() {
+    let members = vec!["M-1".to_string()];
+    let mut r: SonnetReviewV2 = serde_json::from_value(answer()).unwrap();
+    r.decision = "no_buy".into();
+    r.explained_by_public_info = true;
+    // Explained with a URL-bearing explaining source: explained, probability kept.
+    r.explaining_sources =
+        vec![
+            serde_json::from_value(json!({"url": "https://news.example/a", "title": "A"})).unwrap(),
+        ];
+    let with_url = outcome_v2(&r, Side::Yes, &members);
+    assert!(with_url.explained);
+    assert_eq!(with_url.probability, Some(0.8));
+
+    // Explained but the only explaining source has no URL: not explained, and malformed (bad_output).
+    r.decision = "buy".into();
+    r.explaining_sources = vec![serde_json::from_value(json!({"title": "No link"})).unwrap()];
+    let no_url = outcome_v2(&r, Side::Yes, &members);
+    assert!(!no_url.explained);
+    assert_eq!(no_url.probability, None);
+    assert_eq!(
+        decide(Policy::P3, Ok(()), Some(&no_url), 60),
+        Err(Reason::BadOutput)
+    );
+    // No explaining source at all: the same.
+    r.explaining_sources.clear();
+    let none = outcome_v2(&r, Side::Yes, &members);
+    assert!(!none.explained);
+    assert_eq!(
+        decide(Policy::P3, Ok(()), Some(&none), 60),
+        Err(Reason::BadOutput)
+    );
+}
+
+#[test]
+fn a_source_without_url_or_title_does_not_drop_the_review() {
+    let mut a = answer();
+    a["other_sources"] = json!([{"published_at": null}, {"url": "https://c.example/3"}]);
+    let r: SonnetReviewV2 = serde_json::from_value(a).unwrap();
+    assert_eq!(r.other_sources[0].url, "");
+    assert_eq!(r.other_sources[0].title, "");
+    assert_eq!(r.other_sources[1].url, "https://c.example/3");
+    // A missing decision still rejects the reply.
+    let mut b = answer();
+    b.as_object_mut().unwrap().remove("decision");
+    assert!(serde_json::from_value::<SonnetReviewV2>(b).is_err());
 }

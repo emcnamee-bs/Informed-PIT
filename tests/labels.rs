@@ -10,8 +10,9 @@ use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
 use informed_pit::investigate::Deps;
 use informed_pit::labels::{
-    derive, label_of, run_due, schedule, user_prompt, Label, LabelContext, LabelReply, PassRow,
-    MAX_ATTEMPTS, OVERDUE_EXPIRE_S, PASS_OFFSETS_S, RETRY_S,
+    computed_timing, derive, label_of, parse_published, run_due, schedule, user_prompt, Label,
+    LabelContext, LabelReply, PassRow, MAX_ATTEMPTS, OVERDUE_EXPIRE_S, PASS_OFFSETS_S, RETRY_S,
+    SYSTEM_PROMPT,
 };
 use informed_pit::news::NewsEndpoints;
 use rusqlite::{params, Connection};
@@ -276,11 +277,29 @@ async fn label_of_reads_review_and_passes() {
         )
         .unwrap();
     assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::NeverExplained);
+    // A review that says explained but names no explaining source with a URL does not count.
     f.conn
         .execute(
-            "INSERT INTO sonnet_reviews (candidate_id, ts, decision, kind, explained_by_public_info)
-             VALUES (?1, 0, 'no_buy', 'search', 1)",
-            [CAND],
+            "INSERT INTO sonnet_reviews (candidate_id, ts, decision, kind, explained_by_public_info, sources_json)
+             VALUES (?1, 0, 'no_buy', 'search', 1, ?2)",
+            params![
+                CAND,
+                json!({"explaining": [{"url": "", "title": "no link"}], "other": [
+                    {"url": "https://other.example/x", "title": "unrelated"}]})
+                .to_string()
+            ],
+        )
+        .unwrap();
+    assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::NeverExplained);
+    f.conn
+        .execute(
+            "INSERT INTO sonnet_reviews (candidate_id, ts, decision, kind, explained_by_public_info, sources_json)
+             VALUES (?1, 0, 'no_buy', 'search', 1, ?2)",
+            params![
+                CAND,
+                json!({"explaining": [{"url": "https://news.example/fed", "title": "Fed"}], "other": []})
+                    .to_string()
+            ],
         )
         .unwrap();
     assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::ExplainedAtReview);
@@ -357,7 +376,17 @@ async fn run_due_calls_haiku_with_one_search_and_stores_fields() {
     assert_eq!(r.3, "Fed cuts rates");
     assert_eq!(r.4, "2026-11-18 14:20");
     assert_eq!(r.5, MOVE_START + 20 * 60);
-    assert_eq!(r.6, "after");
+    // Published 20 minutes into the 30-minute move: computed `during`; the model's `after` is kept aside.
+    assert_eq!(r.6, "during");
+    let timing_model: String = f
+        .conn
+        .query_row(
+            "SELECT timing_model FROM labels WHERE candidate_id = ?1 AND pass = 1",
+            [CAND],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(timing_model, "after");
     assert!((r.7 - 0.8).abs() < 1e-9);
     assert!(r.8.is_some());
     // The event and the cost row.
@@ -634,4 +663,171 @@ fn user_prompt_escapes_market_text_and_notes_trackers() {
     assert!(s.contains("went down"));
     assert!(s.contains("need no insider"));
     assert!(s.contains("<previous>"));
+}
+
+#[test]
+fn parse_published_accepts_the_usual_shapes() {
+    let at = MOVE_START + 20 * 60; // 2026-11-18 14:20:00 UTC
+    for s in [
+        "2026-11-18T14:20:00Z",
+        "2026-11-18T14:20:00+00:00",
+        "2026-11-18T14:20:00.250Z",
+        "2026-11-18T15:20:00+01:00",
+        "2026-11-18T14:20:00",
+        "2026-11-18T14:20",
+        "2026-11-18 14:20:00",
+        "2026-11-18 14:20",
+        " 2026-11-18 14:20 ",
+    ] {
+        assert_eq!(parse_published(s), Some(at), "{s}");
+    }
+    assert_eq!(parse_published("2026-11-18"), Some(day_start(MOVE_START)));
+    for s in ["unknown", "", "yesterday", "18/11/2026"] {
+        assert_eq!(parse_published(s), None, "{s}");
+    }
+}
+
+#[test]
+fn timing_is_computed_against_the_move_window() {
+    assert_eq!(computed_timing(MOVE_START - 1, MOVE_START, 30), "before");
+    assert_eq!(computed_timing(MOVE_START, MOVE_START, 30), "during");
+    assert_eq!(
+        computed_timing(MOVE_START + 30 * 60, MOVE_START, 30),
+        "during"
+    );
+    assert_eq!(
+        computed_timing(MOVE_START + 30 * 60 + 1, MOVE_START, 30),
+        "after"
+    );
+    // No window: 60 minutes.
+    assert_eq!(
+        computed_timing(MOVE_START + 45 * 60, MOVE_START, 0),
+        "during"
+    );
+    assert_eq!(
+        computed_timing(MOVE_START + 61 * 60, MOVE_START, 0),
+        "after"
+    );
+}
+
+#[test]
+fn prompt_asks_for_rfc3339_and_unknown() {
+    assert!(SYSTEM_PROMPT.contains("RFC 3339 UTC, e.g. 2026-11-18T14:20:00Z"));
+    assert!(SYSTEM_PROMPT.contains("write unknown rather than guess"));
+}
+
+/// Mount the market read a pass makes (title, subtitle, rules).
+async fn mount_market(f: &Fx) {
+    Mock::given(method("GET"))
+        .and(path("/markets/M-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"market": {
+            "ticker": "M-1", "event_ticker": "EV", "title": "Fed decision", "yes_sub_title": "Cut by 25bp",
+            "rules_primary": "Resolves yes if the Fed cuts.", "close_time": "2026-12-01T00:00:00Z",
+            "status": "active", "result": "", "yes_bid_dollars": "0.6000", "yes_ask_dollars": "0.6400",
+            "last_price_dollars": "0.6200", "volume_fp": "10.00", "volume_24h_fp": "5.00",
+            "open_interest_fp": "7.00"}})))
+        .mount(&f.srv)
+        .await;
+}
+
+type Stored = (
+    String,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn stored(f: &Fx, pass: i64) -> Stored {
+    f.conn
+        .query_row(
+            "SELECT status, reason, explained, explanation, timing, timing_model FROM labels
+             WHERE candidate_id = ?1 AND pass = ?2",
+            params![CAND, pass],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn explained_without_a_source_url_is_not_explained() {
+    let f = fx().await;
+    only_pass(&f, 1);
+    mount_market(&f).await;
+    mount_haiku(
+        &f,
+        &json!({"explained": true, "explanation": "Probably the Fed memo.", "source_url": "  ",
+                "source_title": null, "published_at": null, "timing": "before", "confidence": 0.7}),
+    )
+    .await;
+    let out = run(&f, MOVE_START + 2 * 3600 + 60, false).await;
+    assert_eq!(out.done, 1);
+    let r = stored(&f, 1);
+    assert_eq!(r.0, "ok");
+    assert_eq!(r.1.as_deref(), Some("explained_no_source"));
+    assert_eq!(r.2, 0, "no URL: not explained");
+    assert_eq!(r.3.as_deref(), Some("Probably the Fed memo."));
+    // No publication time: the model's word stands.
+    assert_eq!(
+        (r.4.as_deref(), r.5.as_deref()),
+        (Some("before"), Some("before"))
+    );
+    // With the other two passes answered "not explained", the candidate is never explained (not "before").
+    for pass in [2, 3] {
+        f.conn
+            .execute(
+                "INSERT INTO labels (candidate_id, pass, due_ts, status, explained) VALUES (?1, ?2, 0, 'ok', 0)",
+                params![CAND, pass],
+            )
+            .unwrap();
+    }
+    assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::NeverExplained);
+    // An `ok` pass explained without a URL cannot exist.
+    let bad: i64 = f
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM labels WHERE status = 'ok' AND explained = 1
+                 AND COALESCE(source_url, '') = ''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(bad, 0);
+}
+
+#[tokio::test]
+async fn timing_comes_from_published_at_before_during_after() {
+    for (published, model, want) in [
+        ("2026-11-18T13:00:00Z", "during", "before"),
+        ("2026-11-18T16:00:00Z", "before", "after"),
+        ("2026-11-18T14:10:00Z", "unknown", "during"),
+    ] {
+        let f = fx().await;
+        only_pass(&f, 1);
+        mount_market(&f).await;
+        mount_haiku(
+            &f,
+            &json!({"explained": true, "explanation": "x", "source_url": "https://news.example/a",
+                    "source_title": "A", "published_at": published, "timing": model, "confidence": 0.9}),
+        )
+        .await;
+        run(&f, MOVE_START + 2 * 3600 + 60, false).await;
+        let r = stored(&f, 1);
+        assert_eq!(r.2, 1);
+        assert_eq!(
+            (r.4.as_deref(), r.5.as_deref()),
+            (Some(want), Some(model)),
+            "{published}"
+        );
+    }
 }

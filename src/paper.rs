@@ -103,6 +103,9 @@ pub struct OpenRequest<'a> {
     pub max_price_c: u32,
     /// Refuse once this policy already holds this many open trades in the event.
     pub max_open_per_event: i64,
+    /// Refuse (`size_too_small`) when the walk fills fewer contracts than this: [`crate::policy::MIN_CONTRACTS`]
+    /// for the limit fill (spec section 7: fewer than 5 contracts is no trade), 1 for P0's run-1 walk.
+    pub min_contracts: i64,
     pub now: i64,
 }
 
@@ -120,7 +123,8 @@ pub async fn open(
 ///
 /// Returns the new trade id, or `Ok(None)` when the buy is skipped; every skip is logged as a
 /// `paper_refused` event with its reason: `market_unavailable`, `event_exposure`, `closes_too_soon`,
-/// `book_unavailable` or `no_liquidity` (nothing offered at or below the price limit).
+/// `book_unavailable`, `no_liquidity` (nothing offered at or below the price limit) or `size_too_small` (the
+/// walk filled fewer than [`OpenRequest::min_contracts`]).
 pub async fn open_with(
     client: &Client<'_>,
     conn: &Connection,
@@ -194,6 +198,16 @@ pub async fn open_outcome(
             json!({"max_price_c": req.max_price_c}),
         );
         return Ok(OpenOutcome::Refused("no_liquidity"));
+    }
+    if fill.contracts < req.min_contracts {
+        refuse(
+            log,
+            req,
+            "size_too_small",
+            json!({"filled": fill.contracts, "min_contracts": req.min_contracts,
+                   "max_price_c": req.max_price_c}),
+        );
+        return Ok(OpenOutcome::Refused("size_too_small"));
     }
     let fee_c = taker_fee_cents(fill.contracts, fill.avg_price_c.round() as u32);
     let book_path = log.store_raw(

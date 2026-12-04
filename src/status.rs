@@ -1,7 +1,8 @@
 //! `status.json` for wall tile 15 (spec section 12): built from the database, written atomically every minute.
 //!
-//! Four policies (P0 run-1 rules, P1 bars v2, P2 bars v2 with the run-2 prefilter off, P3 search review) are
-//! paper-traded side by side; the headline `verdict` is P3's, `verdicts` and `policies[]` carry all four.
+//! Four policies are paper-traded side by side: P0 the run-1 control (run-1 rules and review, run-1 book walk), P1
+//! the R4 prefilter rules alone, P2 the rules plus a Sonnet bars-only review (v2 prompt), P3 the rules plus a
+//! Sonnet review with web search. The headline `verdict` is P3's; `verdicts` and `policies[]` carry all four.
 //!
 //! Definitions the tile relies on:
 //! - **lights** (`ok` / `warn` / `down`, or `off` when the phase switches the part off): the watcher, scorer,

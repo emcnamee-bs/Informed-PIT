@@ -15,7 +15,7 @@ Build and test on mini-mac (no local Rust toolchain on ermac): `bash scripts/rem
 
 ## Runbook (read this when the tile is red)
 
-Quick finds: **stop it** = `informed-pit pause` or `touch $PIT_DATA/PAUSE` (see Commands) · **spend and caps** =
+Quick finds: **stop it** = `informed-pit pause` or `touch ~/informed-pit2-data/PAUSE` (see Commands) · **spend and caps** =
 Caps · **backups** = `$PIT_DATA/backups/`, Data layout · **a trade that will not settle** = Manual void.
 
 ### Commands
@@ -24,7 +24,7 @@ Caps · **backups** = `$PIT_DATA/backups/`, Data layout · **a trade that will n
 |---|---|
 | `informed-pit run` | The service (systemd runs it): universe refresh at start and daily at 06:00 UTC (database backup right before it), watcher + scorer every minute, investigator (four policies), labeller, settlement every 10 min, `status.json` every minute. `--rules <file>` picks the universe rules (default `config/universe.toml`, also found next to the repo the binary was built in). |
 | `informed-pit start --confirm` | Starts the 30-day run now (stores `run_start_ts` / `run_end_ts` in the database). Refuses if a run was already started. Before this the service only watches and scores (warm-up). |
-| `informed-pit pause` / `resume` | **Kill switch**: no new investigations and no label passes (watching, scoring and settlement continue). Sets a flag in the database and creates/removes the file `$PIT_DATA/PAUSE`; either one pauses. `touch $PIT_DATA/PAUSE` works without the binary. |
+| `informed-pit pause` / `resume` | **Kill switch**: no new investigations and no label passes (watching, scoring and settlement continue). Sets a flag in the database and creates/removes the file `~/informed-pit2-data/PAUSE`; either one pauses. `touch ~/informed-pit2-data/PAUSE` works without the binary (or run `informed-pit pause`). |
 | `informed-pit status` | Prints the status JSON (same as `$PIT_DATA/status.json`, built fresh): phase, day, spend and caps, per-policy ledgers and verdicts, label counts, lights. |
 | `informed-pit report <candidate_id> [--json]` | The whole trail of one candidate: members, the four policies' decisions, reviews and their sources, labelling passes and the derived label, LLM calls (metering), paper trades, settlements, events, errors. |
 | `informed-pit verdict` | One verdict per policy (`P0`..`P3`): KEEP / SHUT OFF / NOT ENOUGH TRADES on the settled paper trades, with the 95 % event-clustered range; provisional until that policy's last trade settles. |
@@ -32,6 +32,7 @@ Caps · **backups** = `$PIT_DATA/backups/`, Data layout · **a trade that will n
 | `informed-pit backup` | Copies the database to `$PIT_DATA/backups/pit-YYYY-MM-DD.db` and prints the path (the service does this daily at 06:00 UTC; the 7 newest copies are kept). |
 | `informed-pit universe [--dry-run]` | Builds the market universe once (dry run: prints what would be kept, touches no data). |
 | `informed-pit llm-smoke` | Four live calls, about 3 cents, counted against the caps: tiny Haiku and Sonnet JSON calls, then one Sonnet call with web search + fetch and one Haiku call with web search. Prints model served, tokens, searches billed, cost and latency per call, and the total searches billed (expected 2). Needs `ANTHROPIC_API_KEY`; run it before `start --confirm`. |
+| `informed-pit review-smoke <ticker>` | One live P3 search review (real prompt, tools and limits) of a live market with a synthetic 10 c / 5 min move; no review row. Prints model, tokens, searches billed, cost, latency, text blocks in the final reply, whether the JSON parsed, and decision / probability / explaining sources. Roughly 10-50 cents, counted against the caps; run it before `start --confirm` to size the search limits. |
 | `informed-pit news-smoke <query>` | One live Bing News RSS search (no key): hit count and the newest and oldest hit age. |
 
 ### Lifecycle

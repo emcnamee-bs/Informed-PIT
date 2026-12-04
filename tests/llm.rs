@@ -559,6 +559,7 @@ fn tool_opts(max_uses: u32) -> CallOpts {
         tools: vec![web_search_tool(max_uses), web_fetch_tool(3, 20_000)],
         effort: Some("high"),
         search_max_uses: max_uses,
+        deadline_ts: None,
     }
 }
 
@@ -673,6 +674,95 @@ async fn tool_call_parses_last_text_block() {
     assert_eq!(v, json!({"answer":"final"}));
     // No usage.server_tool_use: nothing billed for searches.
     assert_eq!(meta.search_count, 0);
+}
+
+#[tokio::test]
+async fn tool_call_joins_cited_text_blocks() {
+    let server = MockServer::start().await;
+    let mut body = reply("claude-sonnet-5-5", "unused", "end_turn", 10, 5);
+    body["content"] = json!([
+        {"type": "text", "text": "Searching"},
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+         "input": {"query": "q"}},
+        {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
+        {"type": "text", "text": "{\"a\":1,"},
+        {"type": "text", "text": "\"b\":2}",
+         "citations": [{"type": "web_search_result_location", "url": "https://example.com/x",
+                        "title": "X", "encrypted_index": "abc", "cited_text": "b is 2"}]}
+    ]);
+    mount(&server, body).await;
+    let f = fx();
+    let (v, _) = tool_call(&llm(&f, &server), Model::Sonnet, 500, &tool_opts(4))
+        .await
+        .unwrap();
+    assert_eq!(v, json!({"a": 1, "b": 2}));
+}
+
+#[tokio::test]
+async fn tool_call_strips_a_json_fence() {
+    let server = MockServer::start().await;
+    let mut body = reply("claude-sonnet-5-5", "unused", "end_turn", 10, 5);
+    body["content"] = json!([
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_fetch",
+         "input": {"url": "https://example.com"}},
+        {"type": "web_fetch_tool_result", "tool_use_id": "srvtoolu_1", "content": {}},
+        {"type": "text", "text": "```json
+{\"answer\": \"fenced\"}
+```"}
+    ]);
+    mount(&server, body).await;
+    let f = fx();
+    let (v, _) = tool_call(&llm(&f, &server), Model::Sonnet, 500, &tool_opts(4))
+        .await
+        .unwrap();
+    assert_eq!(v, json!({"answer": "fenced"}));
+}
+
+#[tokio::test]
+async fn pause_turn_after_the_deadline_is_not_resumed() {
+    let server = MockServer::start().await;
+    let mut paused = reply("claude-sonnet-5-5", "unused", "pause_turn", 100, 10);
+    paused["content"] = json!([
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+         "input": {"query": "q"}}
+    ]);
+    mount(&server, paused).await;
+    let f = fx();
+    let opts = CallOpts {
+        deadline_ts: Some(now() - 1),
+        ..tool_opts(4)
+    };
+    let err = tool_call(&llm(&f, &server), Model::Sonnet, 500, &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Deadline), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "candidate deadline passed before the tool loop finished"
+    );
+    // The first request is always sent; no resume follows it.
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(rows(&f.conn), 1);
+}
+
+#[tokio::test]
+async fn bad_json_after_the_deadline_is_not_retried() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        reply("claude-sonnet-5-5", "no json here", "end_turn", 10, 5),
+    )
+    .await;
+    let f = fx();
+    let opts = CallOpts {
+        deadline_ts: Some(now() - 1),
+        ..tool_opts(4)
+    };
+    let err = tool_call(&llm(&f, &server), Model::Sonnet, 500, &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Deadline), "{err:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -847,6 +937,7 @@ async fn reserve_counts_fetch_and_search_result_tokens() {
         tools: vec![web_search_tool(2)],
         effort: None,
         search_max_uses: 2,
+        deadline_ts: None,
     };
     tool_call(&l, Model::Sonnet, 500, &search_only)
         .await
@@ -858,6 +949,7 @@ async fn reserve_counts_fetch_and_search_result_tokens() {
         tools: vec![web_search_tool(2), web_fetch_tool(3, 20_000)],
         effort: None,
         search_max_uses: 2,
+        deadline_ts: None,
     };
     let err = tool_call(&l, Model::Sonnet, 500, &with_fetch)
         .await

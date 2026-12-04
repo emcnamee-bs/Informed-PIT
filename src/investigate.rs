@@ -2,8 +2,9 @@
 //!
 //! [`run_one`] takes one `queued` candidate to `decided` (or back to `queued` for a retry):
 //!
-//! queued -> investigating -> load, live markets, one Bing RSS request (stored, not read) -> P0, P1, P2, P3
-//! each decide into their own ledger -> decided (reason `buys=<n>`).
+//! queued -> investigating -> load, live markets, one Bing RSS request (stored, not read) -> P1, P0, P2, P3
+//! ([`policy::RUN_ORDER`]: P1 needs no review and decides first) each decide into their own ledger -> decided
+//! (reason `buys=<n>`).
 //!
 //! - **One row per policy.** Every policy writes exactly one `policy_decisions` row per candidate (with an
 //!   `events` row `policy_decision` and a JSONL line), whatever happens to it: a buy with its `trade_id`, or a
@@ -13,8 +14,10 @@
 //! - **Reviews.** P0 always gets the run-1 review ([`review::review_v1`]); P2 the v2 bars review and P3 the
 //!   search review ([`review::review_v2`]), each only when the R4 prefilter passes, and P3 only while
 //!   [`Deps::search_allowed`] (else `cap_skipped:search_pressure`). A review refused by the spend governor is
-//!   that policy's `cap_skipped:<scope>`; any other failed review is that policy's `review_error`. Neither is
-//!   retried, nor does it stop the other policies.
+//!   that policy's `cap_skipped:<scope>`; a P2/P3 review whose tool loop or bad-JSON retry would start after the
+//!   candidate's deadline (`created_ts + MAX_ELAPSED_S`) is that policy's `stale` (detail
+//!   `{"stage":"review_deadline"}`); any other failed review is that policy's `review_error`. None is retried,
+//!   nor does it stop the other policies.
 //! - **Decision time and staleness** (spec section 7). Each policy decides on its own snapshot of the best
 //!   market: at its turn, and again (fresh from Kalshi) when its review returns. The prefilter, the limit and
 //!   the size use the live side mid of that snapshot. A policy that is stale at its decision time (more than
@@ -407,7 +410,7 @@ async fn pipeline(
     let members = load_members(conn, id)?;
     let tickers: Vec<String> = members.iter().map(|m| m.ticker.clone()).collect();
     let done = decided_policies(conn, id)?;
-    let todo: Vec<Policy> = Policy::ALL
+    let todo: Vec<Policy> = policy::RUN_ORDER
         .into_iter()
         .filter(|p| !done.contains(p.as_str()))
         .collect();
@@ -553,6 +556,9 @@ async fn run_policy(
                 Err(LlmError::CapHit { scope }) => {
                     return Ok(row.no_buy(format!("cap_skipped:{scope}"), json!({})));
                 }
+                Err(LlmError::Deadline) => {
+                    return Ok(row.no_buy("stale", json!({"stage": "review_deadline"})));
+                }
                 Err(e) => {
                     return Ok(row.no_buy("review_error", json!({"error": e.to_string()})));
                 }
@@ -637,18 +643,20 @@ async fn open_trade(
         return Ok(row.no_buy("no_price", json!({"ticker": ticker})));
     };
     row.side_mid_c = Some(side_mid);
-    let (fill, target, max_price_c, max_open) = match row.policy.fill() {
+    let (fill, target, max_price_c, max_open, min_contracts) = match row.policy.fill() {
         FillRule::Run1BookWalk => (
             "run1_book_walk",
             RUN1_TARGET,
             RUN1_MAX_PRICE_C,
             RUN1_MAX_OPEN_PER_EVENT,
+            1,
         ),
         FillRule::Limit => (
             "limit",
             policy::fixed_risk_contracts(side_mid),
             policy::limit_c(side_mid),
             policy::MAX_OPEN_PER_EVENT,
+            policy::MIN_CONTRACTS,
         ),
     };
     row.limit_c = Some(max_price_c);
@@ -673,6 +681,7 @@ async fn open_trade(
         target,
         max_price_c,
         max_open_per_event: max_open,
+        min_contracts,
         now,
     };
     match paper::open_outcome(&deps.kalshi(), deps.conn, deps.log, &request).await? {
@@ -738,7 +747,10 @@ async fn review(
             })
         }
         ReviewKind::BarsV2 | ReviewKind::Search => {
-            let (review_id, r) = review::review_v2(llm, conn, cand.id, kind, input).await?;
+            // No resume or retry starts after the moment the policy would be stale anyway.
+            let deadline = cand.created_ts + MAX_ELAPSED_S;
+            let (review_id, r) =
+                review::review_v2_until(llm, conn, cand.id, kind, input, Some(deadline)).await?;
             Ok(Reviewed {
                 review_id,
                 outcome: review::outcome_v2(&r, cand.direction, &tickers),

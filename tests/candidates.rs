@@ -463,6 +463,51 @@ fn queued_expires_after_20min() {
 }
 
 #[test]
+fn queue_timeout_records_one_no_buy_per_policy() {
+    let (_d, c, l) = setup();
+    let Outcome::NewCandidate(id) = feed(&c, &l, "M1", "EV", &yes(85.0, 60, T0), T0) else {
+        panic!()
+    };
+    // An earlier attempt already recorded P1: it keeps its row.
+    c.execute(
+        "INSERT INTO policy_decisions (candidate_id, policy, ts, decision, reason, side)
+         VALUES (?1, 'P1', ?2, 'no_buy', 'prefilter:side_price', 'yes')",
+        params![id, T0],
+    )
+    .unwrap();
+    assert_eq!(expire_old(&c, &l, T0 + 20 * 60 + 1).unwrap(), 1);
+    let rows = |c: &Connection| -> Vec<(String, String, String)> {
+        c.prepare(
+            "SELECT policy, decision, reason FROM policy_decisions WHERE candidate_id = ?1 ORDER BY policy",
+        )
+        .unwrap()
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let got = rows(&c);
+    assert_eq!(got.len(), 4);
+    for (p, d, r) in &got {
+        if p == "P1" {
+            assert_eq!(r, "prefilter:side_price");
+        } else {
+            assert_eq!((d.as_str(), r.as_str()), ("no_buy", "queue_timeout"), "{p}");
+        }
+    }
+    assert_eq!(
+        count(
+            &c,
+            "SELECT COUNT(*) FROM events WHERE kind = 'policy_decision'"
+        ),
+        3
+    );
+    // A second call changes nothing.
+    assert_eq!(expire_old(&c, &l, T0 + 30 * 60).unwrap(), 0);
+    assert_eq!(rows(&c), got);
+}
+
+#[test]
 fn daily_cap_comes_from_the_setting() {
     let (_d, c, l) = setup();
     for i in 0..2 {

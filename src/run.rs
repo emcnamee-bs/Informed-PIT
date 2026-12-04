@@ -297,9 +297,17 @@ pub fn search_allowed(conn: &Connection, settings: &Settings, now: i64) -> rusql
     )
 }
 
-/// The run cap is spent: label passes still due can never run and are expired.
+/// The label-call estimate (USD) used as "the smallest label-call estimate" by [`run_cap_hit`]. The governor's
+/// actual reservation for a pass is about $0.012 (passes 1-2: ~20K input tokens with the tool allowance at Haiku
+/// rates, 800 output tokens, one $0.01 search) to $0.025 (pass 3, two searches); 0.05 rounds that up with room for
+/// a long prompt, so the passes stop slightly before the last cent rather than cycle through `cap_deferred`.
+pub const MIN_LABEL_ESTIMATE_USD: f64 = 0.05;
+
+/// The run cap is spent for label passes: run spend plus the smallest label-call estimate
+/// ([`MIN_LABEL_ESTIMATE_USD`]) passes the cap, so no pass could be admitted by the governor any more. Due passes
+/// are then expired as `run_cap` instead of cycling through `cap_deferred`.
 pub fn run_cap_hit(conn: &Connection, settings: &Settings, now: i64) -> rusqlite::Result<bool> {
-    Ok(spend_run(conn, now)? >= settings.run_usd_cap)
+    Ok(spend_run(conn, now)? + MIN_LABEL_ESTIMATE_USD > settings.run_usd_cap)
 }
 
 /// The candidate the investigator should take now: `None` unless the run is active and not paused; else

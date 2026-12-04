@@ -497,10 +497,11 @@ pub struct ReviewInputV2 {
     pub series_tag: String,
 }
 
-/// One source the search review read or cited. Missing optional fields read as `None`; unknown fields are
-/// ignored.
+/// One source the search review read or cited. Missing optional fields read as `None`, a missing `url` or
+/// `title` as empty (one odd source must not drop a paid review); unknown fields are ignored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Source {
+    #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub title: String,
@@ -531,16 +532,26 @@ pub struct SonnetReviewV2 {
 
 /// The v2 reply in the policy's terms. v2 has no quote check, so `hallucination` is always false; a
 /// probability outside 0..=1 (or NaN) is `None`, which the policy turns into `bad_output`.
+///
+/// `explained` holds only with evidence: `explained_by_public_info` and at least one explaining source with a
+/// non-empty URL. A reply that says explained without such a source is malformed: its probability is dropped
+/// (`None`), so the policy records `bad_output` (a no_buy that is not counted as explained).
 pub fn outcome_v2(r: &SonnetReviewV2, move_dir: Side, members: &[String]) -> ReviewOutcome {
+    let has_url = r
+        .explaining_sources
+        .iter()
+        .any(|s| !s.url.trim().is_empty());
+    let unsupported = r.explained_by_public_info && !has_url;
     ReviewOutcome {
         decision_buy: r.decision == "buy",
-        explained: r.explained_by_public_info,
+        explained: r.explained_by_public_info && has_url,
         hallucination: false,
         side_matches: r.side == side_str(move_dir),
         ticker_ok: ticker_ok(r.ticker.as_deref(), members),
         probability: (0.0..=1.0)
             .contains(&r.probability)
-            .then_some(r.probability),
+            .then_some(r.probability)
+            .filter(|_| !unsupported),
     }
 }
 
@@ -551,6 +562,23 @@ const FETCH_MAX_CONTENT_TOKENS: u32 = 20_000;
 const EFFORT_V2: &str = "high";
 const ROLE_BARS_V2: &str = "sonnet_review_bars_v2";
 const ROLE_SEARCH: &str = "sonnet_review_search";
+
+/// Output cap of the search review (also what `review-smoke` uses).
+pub const SEARCH_MAX_TOKENS: u32 = MAX_TOKENS;
+
+/// The [`CallOpts`] of the P3 search review: web search and web fetch ([`SEARCH_MAX_USES`] / [`FETCH_MAX_USES`]
+/// uses, [`FETCH_MAX_CONTENT_TOKENS`] per page) at effort `high`, no deadline.
+pub fn search_call_opts() -> CallOpts {
+    CallOpts {
+        tools: vec![
+            web_search_tool(SEARCH_MAX_USES),
+            web_fetch_tool(FETCH_MAX_USES, FETCH_MAX_CONTENT_TOKENS),
+        ],
+        effort: Some(EFFORT_V2),
+        search_max_uses: SEARCH_MAX_USES,
+        deadline_ts: None,
+    }
+}
 
 fn kind_str(kind: ReviewKind) -> &'static str {
     match kind {
@@ -666,7 +694,7 @@ fn parse_v2(value: &Value) -> Result<SonnetReviewV2, String> {
 /// Call Sonnet for a v2 review and store it as a `sonnet_reviews` row (kind, probability, sources, searches
 /// used, the raw reply); returns the row id and the answer.
 ///
-/// `BarsV2` is a schema-constrained call at effort `high` through [`Llm::json_call_with_effort`] (`json_call`
+/// `BarsV2` is a schema-constrained call at effort `high` through [`Llm::json_call_with_opts`] (`json_call`
 /// stays at `medium` for the run-1 roles). `Search` is a server-tool call with web search and web fetch (4 uses
 /// each) at effort `high`; tools rule out a schema, so the prompt asks for the JSON object as the last text.
 /// `BarsV1` is the run-1 review ([`review_v1`]) and is refused with [`LlmError::BadJson`] before any call.
@@ -677,6 +705,20 @@ pub async fn review_v2(
     kind: ReviewKind,
     input: &ReviewInputV2,
 ) -> Result<(i64, SonnetReviewV2), LlmError> {
+    review_v2_until(llm, conn, candidate_id, kind, input, None).await
+}
+
+/// [`review_v2`] with a deadline (unix seconds): no resume of the search tool loop and no bad-JSON retry starts
+/// at or after `deadline_ts` ([`LlmError::Deadline`]). The investigator passes the candidate's staleness
+/// deadline.
+pub async fn review_v2_until(
+    llm: &Llm<'_>,
+    conn: &Connection,
+    candidate_id: i64,
+    kind: ReviewKind,
+    input: &ReviewInputV2,
+    deadline_ts: Option<i64>,
+) -> Result<(i64, SonnetReviewV2), LlmError> {
     let user = user_prompt_v2(input);
     let (value, meta) = match kind {
         ReviewKind::BarsV1 => {
@@ -685,7 +727,12 @@ pub async fn review_v2(
             ))
         }
         ReviewKind::BarsV2 => {
-            llm.json_call_with_effort(
+            let opts = CallOpts {
+                effort: Some(EFFORT_V2),
+                deadline_ts,
+                ..CallOpts::default()
+            };
+            llm.json_call_with_opts(
                 Model::Sonnet,
                 ROLE_BARS_V2,
                 Some(candidate_id),
@@ -693,18 +740,14 @@ pub async fn review_v2(
                 &user,
                 schema_v2(),
                 MAX_TOKENS,
-                EFFORT_V2,
+                &opts,
             )
             .await?
         }
         ReviewKind::Search => {
             let opts = CallOpts {
-                tools: vec![
-                    web_search_tool(SEARCH_MAX_USES),
-                    web_fetch_tool(FETCH_MAX_USES, FETCH_MAX_CONTENT_TOKENS),
-                ],
-                effort: Some(EFFORT_V2),
-                search_max_uses: SEARCH_MAX_USES,
+                deadline_ts,
+                ..search_call_opts()
             };
             llm.tool_json_call(
                 Model::Sonnet,

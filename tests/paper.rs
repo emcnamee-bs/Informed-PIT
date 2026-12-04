@@ -4,7 +4,9 @@ use informed_pit::db;
 use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
 use informed_pit::kalshi::{taker_fee_cents, Client, OrderBook, Side};
-use informed_pit::paper::{open_with, settle_due_with, walk_book, OpenRequest};
+use informed_pit::paper::{
+    open_outcome, open_with, settle_due_with, walk_book, OpenOutcome, OpenRequest,
+};
 use informed_pit::policy::Policy;
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -183,6 +185,7 @@ async fn open_for(
         target: 25,
         max_price_c: 92,
         max_open_per_event,
+        min_contracts: 1,
         now: NOW,
     };
     open_with(&client, &fx.conn, &fx.log, &req).await
@@ -547,4 +550,34 @@ async fn settlement_fetches_each_ticker_once() {
     assert_eq!(n, 2, "one settlement row per trade");
     let settled_logs = log_text(&fx).matches("paper_settled").count();
     assert_eq!(settled_logs, 2);
+}
+
+#[tokio::test]
+async fn limit_fill_under_min_contracts_is_refused() {
+    let fx = fx().await;
+    mock_market(&fx.server, "M-1", "EV-A", NOW + 3600, "").await;
+    // Only 3 contracts at or under the 63 c limit (no bid 37 = yes ask 63); the rest is above it.
+    mock_book(&fx.server, "M-1", &[(37, 3), (30, 50)]).await;
+    let client = Client::with_base(&fx.http, &fx.server.uri());
+    let req = OpenRequest {
+        policy: Policy::P2,
+        candidate_id: 1,
+        ticker: "M-1",
+        side: Side::Yes,
+        target: 25,
+        max_price_c: 63,
+        max_open_per_event: 2,
+        min_contracts: informed_pit::policy::MIN_CONTRACTS,
+        now: NOW,
+    };
+    let out = open_outcome(&client, &fx.conn, &fx.log, &req)
+        .await
+        .unwrap();
+    assert_eq!(out, OpenOutcome::Refused("size_too_small"));
+    assert_eq!(trade_count(&fx.conn), 0);
+    let log = log_text(&fx);
+    assert!(
+        log.contains("paper_refused") && log.contains("size_too_small"),
+        "{log}"
+    );
 }

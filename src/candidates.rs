@@ -332,7 +332,9 @@ pub fn next_queued(conn: &Connection, now: i64) -> rusqlite::Result<Option<i64>>
 }
 
 /// Mark queued candidates created more than [`QUEUE_TIMEOUT_S`] ago as `stale` (reason `queue_timeout`), each
-/// with a `candidate_state` event (in `events` and the log). Returns how many were expired.
+/// with a `candidate_state` event (in `events` and the log), and give every policy of each one that has no
+/// decision yet a `policy_decisions` row `no_buy` / `queue_timeout` (so every candidate keeps one row per
+/// policy). Returns how many were expired.
 pub fn expire_old(conn: &Connection, log: &EventLog, now: i64) -> anyhow::Result<usize> {
     let expired: Vec<(i64, i64)> = crate::db::with_tx(conn, |tx| {
         let rows: Vec<(i64, i64)> = tx
@@ -356,8 +358,39 @@ pub fn expire_old(conn: &Connection, log: &EventLog, now: i64) -> anyhow::Result
     })?;
     for (id, created) in &expired {
         log.log("candidate_state", Some(*id), expired_payload(now - created));
+        record_queue_timeouts(conn, log, *id, now)?;
     }
     Ok(expired.len())
+}
+
+/// A `no_buy` / `queue_timeout` decision row for each policy of candidate `id` that has none.
+fn record_queue_timeouts(
+    conn: &Connection,
+    log: &EventLog,
+    id: i64,
+    now: i64,
+) -> anyhow::Result<()> {
+    let direction: String = conn.query_row(
+        "SELECT direction FROM candidates WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let direction = if direction == "no" {
+        Side::No
+    } else {
+        Side::Yes
+    };
+    let done: std::collections::HashSet<String> = conn
+        .prepare("SELECT policy FROM policy_decisions WHERE candidate_id = ?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for policy in crate::policy::Policy::ALL {
+        if !done.contains(policy.as_str()) {
+            let row = crate::decisions::Row::new(policy).no_buy("queue_timeout", json!({}));
+            crate::decisions::record(conn, log, id, direction, row, now)?;
+        }
+    }
+    Ok(())
 }
 
 /// The `candidate_state` payload of a queue timeout (same shape as the investigator's transitions).
