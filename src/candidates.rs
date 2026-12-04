@@ -26,6 +26,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
 use crate::eventlog::EventLog;
+use crate::features::OrderFlow;
 use crate::kalshi::Side;
 use crate::score::Score;
 
@@ -79,8 +80,11 @@ fn further(side: Side, a: f64, b: f64) -> f64 {
     }
 }
 
-fn score_json(ticker: &str, s: &Score) -> Value {
+fn score_json(ticker: &str, s: &Score, flow: &OrderFlow) -> Value {
     json!({
+        "max_print": flow.max_print,
+        "n_prints": flow.n_prints,
+        "top_share": flow.top_share,
         "ticker": ticker,
         "total": s.total,
         "move_pts": s.move_pts,
@@ -105,6 +109,7 @@ fn store_score(
     ticker: &str,
     event: &str,
     s: &Score,
+    flow: &OrderFlow,
     now: i64,
 ) -> rusqlite::Result<()> {
     tx.execute(
@@ -120,7 +125,7 @@ fn store_score(
             s.to_c,
             s.window_trades,
             s.total,
-            score_json(ticker, s).to_string(),
+            score_json(ticker, s, flow).to_string(),
         ],
     )?;
     Ok(())
@@ -163,9 +168,10 @@ fn add_or_refresh_member(
     c: &Existing,
     ticker: &str,
     s: &Score,
+    flow: &OrderFlow,
     now: i64,
 ) -> rusqlite::Result<bool> {
-    let json = score_json(ticker, s).to_string();
+    let json = score_json(ticker, s, flow).to_string();
     let old_total: Option<f64> = tx
         .query_row(
             "SELECT score_json FROM candidate_markets WHERE candidate_id = ?1 AND ticker = ?2",
@@ -222,6 +228,7 @@ pub fn on_score(
     event_ticker: &str,
     series_tag: &str,
     s: &Score,
+    flow: &OrderFlow,
     now: i64,
     threshold: f64,
     daily_cap: u32,
@@ -235,7 +242,7 @@ pub fn on_score(
 
     // (outcome, event kind, reason) decided inside the transaction.
     let (outcome, reason) = crate::db::with_tx(conn, |tx| {
-        store_score(tx, ticker, event_ticker, s, now)?;
+        store_score(tx, ticker, event_ticker, s, flow, now)?;
         if s.total < threshold {
             return Ok((Outcome::Stored, ""));
         }
@@ -245,7 +252,7 @@ pub fn on_score(
             .as_ref()
             .filter(|c| now - c.created_ts < JOIN_WINDOW_S)
         {
-            return Ok(if add_or_refresh_member(tx, c, ticker, s, now)? {
+            return Ok(if add_or_refresh_member(tx, c, ticker, s, flow, now)? {
                 (Outcome::JoinedCandidate(c.id), "joined_within_30min")
             } else {
                 (Outcome::DedupSuppressed(c.id), "repeat_within_30min")
@@ -272,14 +279,24 @@ pub fn on_score(
             return Ok((Outcome::DailyCapSkipped, "daily_cap"));
         }
         tx.execute(
-            "INSERT INTO candidates (event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts, best_to_c, from_c, series_tag)
-             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?5, ?6, ?7, ?8)",
-            params![event_ticker, direction, move_start_min, s.total, now, to_c, s.from_c, series_tag],
+            "INSERT INTO candidates (event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts, best_to_c, from_c, series_tag, features_json)
+             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                event_ticker,
+                direction,
+                move_start_min,
+                s.total,
+                now,
+                to_c,
+                s.from_c,
+                series_tag,
+                serde_json::to_string(flow)?,
+            ],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute(
             "INSERT INTO candidate_markets (candidate_id, ticker, score_json) VALUES (?1, ?2, ?3)",
-            params![id, ticker, score_json(ticker, s).to_string()],
+            params![id, ticker, score_json(ticker, s, flow).to_string()],
         )?;
         Ok((Outcome::NewCandidate(id), "new_candidate"))
     })?;
@@ -291,7 +308,7 @@ pub fn on_score(
         Outcome::DailyCapSkipped => ("daily_cap_skipped", None),
         Outcome::Stored | Outcome::Ignored => return Ok(outcome),
     };
-    let mut payload = score_json(ticker, s);
+    let mut payload = score_json(ticker, s, flow);
     payload["event_ticker"] = json!(event_ticker);
     payload["series_tag"] = json!(series_tag);
     payload["reason"] = json!(reason);

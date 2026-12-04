@@ -4,6 +4,7 @@ pub mod candidates;
 pub mod config;
 pub mod db;
 pub mod eventlog;
+pub mod features;
 pub mod hostguard;
 pub mod http;
 pub mod investigate;

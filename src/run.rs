@@ -32,6 +32,7 @@ use serde_json::json;
 
 use crate::config::Settings;
 use crate::eventlog::EventLog;
+use crate::features::{self, OrderFlow};
 use crate::http::Http;
 use crate::investigate::{self, Deps, FinalStatus};
 use crate::news::NewsEndpoints;
@@ -574,10 +575,18 @@ pub fn score_all(
         let result = score::load_bars(conn, ticker, minute_ts)
             .map_err(anyhow::Error::from)
             .and_then(|bars| match score::score_market(&bars, minute_ts) {
-                Some(s) => candidates::on_score(
-                    conn, log, ticker, event, tag, &s, minute_ts, threshold, daily_cap,
-                )
-                .map(Some),
+                Some(s) => {
+                    // Only scores that get stored need the trades query.
+                    let flow = if s.total >= candidates::STORE_MIN {
+                        features::order_flow(conn, ticker, s.move_start_ts, minute_ts)?
+                    } else {
+                        OrderFlow::default()
+                    };
+                    candidates::on_score(
+                        conn, log, ticker, event, tag, &s, &flow, minute_ts, threshold, daily_cap,
+                    )
+                    .map(Some)
+                }
                 None => Ok(None),
             });
         match result {

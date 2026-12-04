@@ -1,6 +1,10 @@
 use informed_pit::db;
+use informed_pit::eventlog::EventLog;
+use informed_pit::features::OrderFlow;
 use informed_pit::kalshi::Side;
+use informed_pit::run::score_all;
 use informed_pit::score::{load_bars, score_market, MinuteBar};
+use informed_pit::universe::UniverseRules;
 use rusqlite::params;
 
 /// A UTC minute start.
@@ -391,4 +395,55 @@ fn load_bars_builds_deltas_and_taker_sums() {
             bar(t0 + 240, 52, 60, 0, 7), // 260 - 200
         ]
     );
+}
+
+/// `score_all` end to end: a crawl on a `KXHORMUZWEEKLY` market makes a `tracker` candidate that carries the
+/// order flow of its move window (the 31 bars from `ts(-30)`, each with one yes print and one no print).
+#[test]
+fn score_all_tags_series_and_stores_order_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = db::open(&dir.path().join("pit.db")).unwrap();
+    let log = EventLog::new(dir.path());
+    conn.execute(
+        "INSERT INTO markets (ticker, event_ticker, series_ticker, first_seen_ts, last_seen_ts, active)
+         VALUES ('KXHORMUZWEEKLY-X', 'KXHORMUZWEEKLY-EV', 'KXHORMUZWEEKLY', ?1, ?1, 1)",
+        params![NOW],
+    )
+    .unwrap();
+    let mut volume = 0.0;
+    conn.execute_batch("BEGIN").unwrap();
+    for b in Scenario::crawl().bars() {
+        volume += b.volume as f64;
+        conn.execute(
+            "INSERT INTO snapshots (ticker, ts, mid_c, volume) VALUES ('KXHORMUZWEEKLY-X', ?1, ?2, ?3)",
+            params![b.ts, b.mid_c, volume],
+        )
+        .unwrap();
+        // A bar reads the trades of the minute before it, so these land in this bar.
+        for (side, count) in [("yes", b.taker_yes), ("no", b.taker_no)] {
+            conn.execute(
+                "INSERT INTO trades (trade_id, ticker, ts, yes_price_c, count, taker_side)
+                 VALUES (?1, 'KXHORMUZWEEKLY-X', ?2, 50, ?3, ?4)",
+                params![format!("{}-{side}", b.ts), b.ts - 30, count as f64, side],
+            )
+            .unwrap();
+        }
+    }
+    conn.execute_batch("COMMIT").unwrap();
+    let rules: UniverseRules = "allow_categories = []\n[series_tags]\ntracker = [\"KXHORMUZ\"]"
+        .parse()
+        .unwrap();
+
+    let rep = score_all(&conn, &log, NOW, 80.0, 5, &rules).unwrap();
+    assert_eq!((rep.scored, rep.new_candidates, rep.errors), (1, 1, 0));
+    let (tag, features): (String, String) = conn
+        .query_row(
+            "SELECT series_tag, features_json FROM candidates",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(tag, "tracker");
+    let f: OrderFlow = serde_json::from_str(&features).unwrap();
+    assert_eq!((f.max_print, f.n_prints), (90, 62));
 }

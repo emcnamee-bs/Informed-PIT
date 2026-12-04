@@ -1,6 +1,7 @@
 use informed_pit::candidates::{expire_old, next_queued, on_score, Outcome, DAILY_CAP};
 use informed_pit::db;
 use informed_pit::eventlog::EventLog;
+use informed_pit::features::OrderFlow;
 use informed_pit::kalshi::Side;
 use informed_pit::score::Score;
 use rusqlite::{params, Connection};
@@ -42,7 +43,19 @@ fn yes(total: f64, to_c: u32, now: i64) -> Score {
 }
 
 fn feed(c: &Connection, l: &EventLog, ticker: &str, event: &str, s: &Score, now: i64) -> Outcome {
-    on_score(c, l, ticker, event, "news", s, now, THR, DAILY_CAP).unwrap()
+    on_score(
+        c,
+        l,
+        ticker,
+        event,
+        "news",
+        s,
+        &OrderFlow::default(),
+        now,
+        THR,
+        DAILY_CAP,
+    )
+    .unwrap()
 }
 
 fn count(c: &Connection, sql: &str) -> i64 {
@@ -456,13 +469,37 @@ fn daily_cap_comes_from_the_setting() {
         let now = T0 + i;
         let ev = format!("EV{i}");
         assert!(matches!(
-            on_score(&c, &l, "M", &ev, "news", &yes(85.0, 60, now), now, THR, 2).unwrap(),
+            on_score(
+                &c,
+                &l,
+                "M",
+                &ev,
+                "news",
+                &yes(85.0, 60, now),
+                &OrderFlow::default(),
+                now,
+                THR,
+                2,
+            )
+            .unwrap(),
             Outcome::NewCandidate(_)
         ));
     }
     let now = T0 + 10;
     assert_eq!(
-        on_score(&c, &l, "M", "EV2", "news", &yes(85.0, 60, now), now, THR, 2).unwrap(),
+        on_score(
+            &c,
+            &l,
+            "M",
+            "EV2",
+            "news",
+            &yes(85.0, 60, now),
+            &OrderFlow::default(),
+            now,
+            THR,
+            2,
+        )
+        .unwrap(),
         Outcome::DailyCapSkipped
     );
 }
@@ -497,6 +534,7 @@ fn on_score_stores_series_tag() {
         "KXHORMUZWEEKLY-EV",
         "tracker",
         &yes(85.0, 60, T0),
+        &OrderFlow::default(),
         T0,
         THR,
         DAILY_CAP,
@@ -507,4 +545,43 @@ fn on_score_stores_series_tag() {
         .query_row("SELECT series_tag FROM candidates", [], |r| r.get(0))
         .unwrap();
     assert_eq!(tag, "tracker");
+}
+
+#[test]
+fn score_json_carries_order_flow() {
+    let (_d, c, l) = setup();
+    let flow = OrderFlow {
+        max_print: 300,
+        n_prints: 3,
+        top_share: 0.5,
+    };
+    let out = on_score(
+        &c,
+        &l,
+        "M1",
+        "EV",
+        "news",
+        &yes(85.0, 60, T0),
+        &flow,
+        T0,
+        THR,
+        DAILY_CAP,
+    )
+    .unwrap();
+    assert!(matches!(out, Outcome::NewCandidate(_)));
+    let one = |sql: &str| -> serde_json::Value {
+        let text: String = c.query_row(sql, [], |r| r.get(0)).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let parts = one("SELECT parts_json FROM scores");
+    let member = one("SELECT score_json FROM candidate_markets");
+    for v in [&parts, &member] {
+        assert_eq!(v["max_print"], 300);
+        assert_eq!(v["n_prints"], 3);
+        assert_eq!(v["top_share"], 0.5);
+    }
+    assert_eq!(
+        one("SELECT features_json FROM candidates"),
+        serde_json::json!(flow)
+    );
 }
