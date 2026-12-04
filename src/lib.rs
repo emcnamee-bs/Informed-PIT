@@ -1,5 +1,6 @@
 //! Informed-PIT library: modules shared by the binary and the integration tests.
 
+pub mod analysis;
 pub mod candidates;
 pub mod config;
 pub mod db;

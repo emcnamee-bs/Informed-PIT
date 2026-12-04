@@ -6,7 +6,7 @@ use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
 use informed_pit::kalshi::Client;
 use informed_pit::llm::{Llm, Model, ANTHROPIC_BASE};
-use informed_pit::{config, db, report, run, status, universe};
+use informed_pit::{analysis, config, db, report, run, status, universe};
 
 #[derive(Parser)]
 #[command(
@@ -50,6 +50,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run-level tables: funnel, verdict per policy, what buying every candidate would have made (25 contracts
+    /// at the candidate price) by bucket, labels and slippage. Asks Kalshi for missing results and caches the
+    /// final ones in the database.
+    Analysis {
+        /// JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Read results from the cache only; make no Kalshi requests.
+        #[arg(long)]
+        no_fetch: bool,
+    },
     /// Print the verdict on the settled paper trades (provisional until the last trade settles).
     Verdict,
     /// Build the market universe (the markets the watcher polls).
@@ -81,6 +92,7 @@ async fn main() -> Result<()> {
         Command::Resume => pause_cmd(false),
         Command::Status => status_cmd(),
         Command::Report { candidate_id, json } => report_cmd(candidate_id, json),
+        Command::Analysis { json, no_fetch } => analysis_cmd(json, !no_fetch).await,
         Command::Verdict => verdict_cmd(),
         Command::Backup => backup_cmd(),
         Command::Universe { dry_run, rules } => universe_cmd(dry_run, &rules).await,
@@ -175,6 +187,21 @@ fn report_cmd(candidate_id: i64, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&trail)?);
     } else {
         print!("{}", report::text(&trail));
+    }
+    Ok(())
+}
+
+async fn analysis_cmd(json: bool, fetch: bool) -> Result<()> {
+    let settings = config::Settings::from_env();
+    let conn = open_db(&settings)?;
+    let http = Http::new(EventLog::new(&settings.data_dir));
+    // Hundreds of one-off market reads: keep their bodies out of the data dir's raw/ store.
+    let client = Client::new(&http).without_raw_bodies();
+    let v = analysis::build(&client, &conn, now(), fetch).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        print!("{}", analysis::text(&v));
     }
     Ok(())
 }
