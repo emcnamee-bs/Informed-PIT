@@ -11,3 +11,5 @@ raw/
 status.json
 status.json.tmp
 PAUSE
+__pycache__/
+*.pyc
