@@ -814,16 +814,52 @@ async fn reserve_counts_search_max_uses() {
     });
     let l = Llm::new(&f.http, &f.conn, &f.log, &settings, &server.uri());
     // Sonnet at max_tokens 2000 reserves about $0.02: alone it fits under $0.05 ...
-    let no_search = CallOpts {
-        tools: vec![web_fetch_tool(3, 20_000)],
-        ..CallOpts::default()
-    };
-    tool_call(&l, Model::Sonnet, 2_000, &no_search)
+    tool_call(&l, Model::Sonnet, 2_000, &CallOpts::default())
         .await
         .unwrap();
     // ... but 4 reserved searches ($0.04) on top pass the cap before any request is sent.
     let before = server.received_requests().await.unwrap().len();
     let err = tool_call(&l, Model::Sonnet, 2_000, &tool_opts(4))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::CapHit { scope: "day" }), "{err:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
+    assert_eq!(rows(&f.conn), 1);
+}
+
+#[tokio::test]
+async fn reserve_counts_fetch_and_search_result_tokens() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        reply("claude-sonnet-5-5", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
+    )
+    .await;
+    let f = fx();
+    let settings = Settings::from_lookup(|k| match k {
+        "ANTHROPIC_API_KEY" => Some(KEY.to_string()),
+        "PIT_DAILY_USD_CAP" => Some("0.1".to_string()),
+        _ => None,
+    });
+    let l = Llm::new(&f.http, &f.conn, &f.log, &settings, &server.uri());
+    // Control: 2 searches (about $0.02 + 6k result tokens at $2/MTok + $0.005 output) fit under $0.10.
+    let search_only = CallOpts {
+        tools: vec![web_search_tool(2)],
+        effort: None,
+        search_max_uses: 2,
+    };
+    tool_call(&l, Model::Sonnet, 500, &search_only)
+        .await
+        .unwrap();
+    let before = server.received_requests().await.unwrap().len();
+    // Adding a fetch tool (3 x 20k tokens) plus the searches' 6k result tokens is 66k extra input tokens,
+    // about $0.13 at $2/MTok: the reservation passes the cap although searches + output alone would not.
+    let with_fetch = CallOpts {
+        tools: vec![web_search_tool(2), web_fetch_tool(3, 20_000)],
+        effort: None,
+        search_max_uses: 2,
+    };
+    let err = tool_call(&l, Model::Sonnet, 500, &with_fetch)
         .await
         .unwrap_err();
     assert!(matches!(err, LlmError::CapHit { scope: "day" }), "{err:?}");

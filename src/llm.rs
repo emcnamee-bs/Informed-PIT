@@ -49,6 +49,26 @@ pub struct CallOpts {
     pub search_max_uses: u32,
 }
 
+/// Input tokens one web search's results are assumed to add to the request (reservation estimate only).
+pub const SEARCH_RESULT_TOKENS: u64 = 3_000;
+
+/// Worst-case extra input tokens the server tools add to one request, billed as input: every `web_fetch` tool
+/// can return `max_uses × max_content_tokens`, and every reserved search [`SEARCH_RESULT_TOKENS`].
+fn tool_input_tokens(opts: &CallOpts) -> u64 {
+    let fetch: u64 = opts
+        .tools
+        .iter()
+        .filter(|t| t.get("name").and_then(Value::as_str) == Some("web_fetch"))
+        .map(|t| {
+            t.get("max_uses").and_then(Value::as_u64).unwrap_or(0)
+                * t.get("max_content_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+        })
+        .sum();
+    fetch + opts.search_max_uses as u64 * SEARCH_RESULT_TOKENS
+}
+
 /// Declaration of the server-side web search tool.
 pub fn web_search_tool(max_uses: u32) -> Value {
     json!({"type": "web_search_20260209", "name": "web_search", "max_uses": max_uses})
@@ -729,8 +749,9 @@ impl<'a> Llm<'a> {
         })
     }
 
-    /// Governor: estimate the request (input chars / 3.5 tokens plus `max_tokens` output, at the model's prices,
-    /// plus `search_max_uses` searches at [`SEARCH_USD`]), refuse it when day or run spend plus in-flight
+    /// Governor: estimate the request (input chars / 3.5 tokens plus the tools' result allowance
+    /// ([`tool_input_tokens`]) plus `max_tokens` output, at the model's prices, plus `search_max_uses`
+    /// searches at [`SEARCH_USD`]), refuse it when day or run spend plus in-flight
     /// estimates plus this one would pass a cap, else hold it. `prior_chars` is assistant content resent on a
     /// resume.
     #[allow(clippy::too_many_arguments)]
@@ -746,7 +767,7 @@ impl<'a> Llm<'a> {
         prior_chars: usize,
     ) -> Result<Reservation<'_>, LlmError> {
         let chars = system.chars().count() + user.chars().count() + prior_chars;
-        let in_tokens = (chars as f64 / CHARS_PER_TOKEN).ceil();
+        let in_tokens = (chars as f64 / CHARS_PER_TOKEN).ceil() + tool_input_tokens(opts) as f64;
         let p = prices(model, in_tokens as u64);
         let estimate = (in_tokens * p.input + max_tokens as f64 * p.output) / 1e6
             + opts.search_max_uses as f64 * SEARCH_USD;
