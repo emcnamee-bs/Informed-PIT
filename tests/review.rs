@@ -9,10 +9,10 @@ use informed_pit::features::OrderFlow;
 use informed_pit::http::Http;
 use informed_pit::kalshi::Side;
 use informed_pit::llm::Llm;
-use informed_pit::policy::{decide, Policy, Reason, ReviewKind};
+use informed_pit::policy::{decide, limit_c, Policy, Reason, ReviewKind, PROB_MARGIN};
 use informed_pit::review::{
-    outcome_v2, review_v2, user_prompt_v2, ReviewBar, ReviewInputV2, ReviewMarket, SonnetReviewV2,
-    BASE_RATES, MAX_RULES_CHARS, SYSTEM_PROMPT_V2_BARS, SYSTEM_PROMPT_V2_SEARCH,
+    buy_threshold, outcome_v2, review_v2, user_prompt_v2, ReviewBar, ReviewInputV2, ReviewMarket,
+    SonnetReviewV2, BASE_RATES, MAX_RULES_CHARS, SYSTEM_PROMPT_V2_BARS, SYSTEM_PROMPT_V2_SEARCH,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -163,6 +163,72 @@ fn v2_search_prompt_mentions_last_24_hours_and_timing() {
     }
     assert!(!b.contains("last 24 hours"));
     assert!(!b.contains("web_search"));
+    // Shared rules, identical in both prompts; no hard-coded threshold numbers.
+    for rule in [
+        "\"during\" = from the move start to the move end",
+        "can explain it only if it reports something that happened before or during the move",
+        "needs no insider; weigh that in your probability, but do not report it as a public explanation",
+        "buy_threshold.min_probability",
+    ] {
+        assert!(s.contains(rule) && b.contains(rule), "{rule:?}");
+    }
+    for p in [s, b] {
+        assert!(!p.contains("0.08") && !p.contains("3 c over"));
+    }
+}
+
+#[test]
+fn v2_user_prompt_states_buy_threshold_from_policy_constants() {
+    // YES move, current YES mid 61.5: limit = ceil(61.5) + 3 = 65, threshold 0.65 + 0.05.
+    let limit = limit_c(61.5);
+    let expected = limit as f64 / 100.0 + PROB_MARGIN;
+    assert_eq!(limit, 65);
+    let (l, p) = buy_threshold(Side::Yes, Some(61.5)).unwrap();
+    assert_eq!(l, limit);
+    assert!(
+        (p - expected).abs() < 1e-9 && (p - 0.70).abs() < 1e-9,
+        "{p}"
+    );
+    let text = user_prompt_v2(&input());
+    assert!(
+        text.contains(
+            "To buy, your probability must be at least 0.70: the limit price 65 c plus 5 points."
+        ),
+        "{text}"
+    );
+    let doc = doc_of(&text);
+    assert_eq!(doc["buy_threshold"]["limit_price_c"], 65);
+    assert!((doc["buy_threshold"]["min_probability"].as_f64().unwrap() - expected).abs() < 1e-9);
+    // NO move: the side mid is 100 - 61.5 = 38.5 -> limit 42.
+    assert_eq!(
+        buy_threshold(Side::No, Some(61.5)).unwrap().0,
+        limit_c(38.5)
+    );
+    // No current mid: no object, the text says unknown.
+    let mut i = input();
+    i.markets[0].current_mid_c = None;
+    let text = user_prompt_v2(&i);
+    assert!(text.contains("The buy threshold is unknown"));
+    assert!(doc_of(&text).get("buy_threshold").is_none());
+}
+
+fn doc_of(p: &str) -> Value {
+    let start = p
+        .find(
+            "<investigation>
+",
+        )
+        .unwrap()
+        + "<investigation>
+"
+        .len();
+    let end = p
+        .rfind(
+            "
+</investigation>",
+        )
+        .unwrap();
+    serde_json::from_str(&p[start..end]).unwrap()
 }
 
 #[test]
@@ -184,6 +250,8 @@ fn v2_user_prompt_carries_base_rates_flow_and_tag() {
     assert_eq!(doc["move"]["move_start_utc"], "2025-12-04T00:00:00Z");
     assert_eq!(doc["move"]["now_ts"], NOW);
     assert_eq!(doc["move"]["now_utc"], "2025-12-04T00:06:00Z");
+    assert_eq!(doc["move"]["move_end_ts"], MOVE_START + 30 * 60);
+    assert_eq!(doc["move"]["move_end_utc"], "2025-12-04T00:30:00Z");
     assert_eq!(doc["minute_bars"]["ticker"], "M-1");
     assert_eq!(doc["minute_bars"]["bars"][0]["taker_yes"], 250);
 }
