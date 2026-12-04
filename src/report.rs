@@ -1,12 +1,16 @@
 //! `informed-pit report <candidate_id>`: the whole trail of one candidate, as JSON or readable text.
 //!
-//! Sections in pipeline order: candidate, member markets, the Bing search, Sonnet reviews, LLM calls (metering
-//! only, not the prompt bodies, which stay in `llm_calls`), paper trades, settlements, events and errors.
+//! Sections in pipeline order: `candidate`, `members` (its markets), the RSS `searches`, the Sonnet `reviews`
+//! (kind, decision, probability, `sources` parsed from `sources_json`, reasoning), the four `policy_decisions`
+//! (P0 to P3, every column), the `labels` (the stored passes and the `derived_label`), `llm_calls` (metering
+//! only, not the prompt bodies, which stay in the table), `paper_trades`, `settlements`, `events` and `errors`.
 
 use anyhow::{bail, Result};
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+
+use crate::labels;
 
 /// Longest value printed in text mode (JSON mode prints everything).
 const TEXT_MAX_CHARS: usize = 400;
@@ -22,13 +26,23 @@ const SECTIONS: &[(&str, &str)] = &[
         "SELECT * FROM searches WHERE candidate_id = ?1 ORDER BY id",
     ),
     (
-        "sonnet_reviews",
-        "SELECT * FROM sonnet_reviews WHERE candidate_id = ?1 ORDER BY id",
+        "reviews",
+        "SELECT id, ts, kind, decision, side, ticker, probability, explained_by_public_info, searches_used,
+                sources_json, reasoning FROM sonnet_reviews WHERE candidate_id = ?1 ORDER BY id",
+    ),
+    (
+        "policy_decisions",
+        "SELECT * FROM policy_decisions WHERE candidate_id = ?1 ORDER BY policy, id",
+    ),
+    (
+        "labels",
+        "SELECT * FROM labels WHERE candidate_id = ?1 ORDER BY pass",
     ),
     (
         "llm_calls",
         "SELECT id, ts, role, model_requested, model_used, status, error, input_tokens, output_tokens,
-                cost_usd, latency_ms FROM llm_calls WHERE candidate_id = ?1 ORDER BY id",
+                cost_usd, latency_ms, search_count, resume_index
+         FROM llm_calls WHERE candidate_id = ?1 ORDER BY id",
     ),
     (
         "paper_trades",
@@ -71,19 +85,42 @@ fn rows(conn: &Connection, sql: &str, id: i64) -> rusqlite::Result<Vec<Value>> {
     Ok(out)
 }
 
-/// The trail as one JSON object (one key per section; `candidate` is an object, the rest arrays).
+/// `sources_json` (text) becomes `sources`, the parsed list (the text itself when it is not JSON).
+fn parse_sources(review: &mut Value) {
+    let Some(obj) = review.as_object_mut() else {
+        return;
+    };
+    let sources = match obj.remove("sources_json") {
+        Some(Value::String(t)) => serde_json::from_str(&t).unwrap_or(Value::String(t)),
+        _ => Value::Null,
+    };
+    obj.insert("sources".to_string(), sources);
+}
+
+/// The trail as one JSON object (one key per section; `candidate` is an object, `labels` is
+/// `{passes: [...], derived_label}`, the rest arrays).
 pub fn build(conn: &Connection, candidate_id: i64) -> Result<Value> {
     let mut out = Map::new();
     for (name, sql) in SECTIONS {
         let mut r = rows(conn, sql, candidate_id)?;
-        if *name == "candidate" {
-            if r.is_empty() {
-                bail!("no candidate {candidate_id}");
+        let v = match *name {
+            "candidate" => {
+                if r.is_empty() {
+                    bail!("no candidate {candidate_id}");
+                }
+                r.remove(0)
             }
-            out.insert((*name).to_string(), r.remove(0));
-        } else {
-            out.insert((*name).to_string(), Value::Array(r));
-        }
+            "reviews" => {
+                r.iter_mut().for_each(parse_sources);
+                Value::Array(r)
+            }
+            "labels" => json!({
+                "passes": r,
+                "derived_label": labels::label_of(conn, candidate_id)?.as_str(),
+            }),
+            _ => Value::Array(r),
+        };
+        out.insert((*name).to_string(), v);
     }
     Ok(Value::Object(out))
 }
@@ -118,7 +155,7 @@ fn row_text(row: &Value) -> String {
 }
 
 /// The trail as readable text: one header per section, one line per row (`column=value`, nulls left out,
-/// long values cut at 400 characters).
+/// long values cut at 400 characters). `labels` shows its derived label in the header, then the passes.
 pub fn text(trail: &Value) -> String {
     let mut out = String::new();
     for (name, _) in SECTIONS {
@@ -127,6 +164,17 @@ pub fn text(trail: &Value) -> String {
             Value::Array(rows) => {
                 out.push_str(&format!("== {name} ({})\n", rows.len()));
                 for r in rows {
+                    out.push_str(&format!("  {}\n", row_text(r)));
+                }
+            }
+            Value::Object(o) if *name == "labels" => {
+                let passes = o.get("passes").and_then(Value::as_array);
+                let derived = o.get("derived_label").map_or(String::new(), short);
+                out.push_str(&format!(
+                    "== {name} (derived_label={derived}, {} passes)\n",
+                    passes.map_or(0, Vec::len)
+                ));
+                for r in passes.into_iter().flatten() {
                     out.push_str(&format!("  {}\n", row_text(r)));
                 }
             }
