@@ -295,7 +295,7 @@ fn v14_schema_has_policy_tables_and_generation_2() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, 15);
     let generation: String = conn
         .query_row(
             "SELECT value FROM kv WHERE key = 'schema_generation'",

@@ -14,11 +14,17 @@ pub const CANDIDATE_STATUSES: [&str; 5] = ["queued", "investigating", "decided",
 
 const MIGRATIONS: &[&str] = &[
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
-    SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14,
+    SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15,
 ];
 
 /// The schema version that starts generation 2 (four policies, labels); older databases are run-1 databases.
 const GENERATION_2_VERSION: usize = 14;
+
+/// v15: at most one decision per candidate and policy, enforced (a retried investigation resumes after the
+/// policies that already decided and must never write a second row).
+const SCHEMA_V15: &str = "
+CREATE UNIQUE INDEX policy_decisions_candidate_policy ON policy_decisions(candidate_id, policy);
+";
 
 /// v14: schema generation 2 (four paper policies P0..P3 decided per candidate, plus labelling passes). Only ever
 /// applied to an empty database ([`migrate`] refuses a run-1 database that holds candidates), so `candidates`,

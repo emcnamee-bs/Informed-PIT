@@ -33,6 +33,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::config::Settings;
+use crate::decisions::{record, Row};
 use crate::eventlog::EventLog;
 use crate::features::{self, OrderFlow};
 use crate::http::Http;
@@ -41,9 +42,7 @@ use crate::llm::{Llm, LlmError};
 use crate::news::{self, NewsEndpoints};
 use crate::paper::{self, OpenOutcome};
 use crate::policy::{self, FillRule, Policy, PrefilterInput, ReviewKind, ReviewOutcome};
-use crate::review::{
-    self, side_str, Branch, Coverage, ReviewBar, ReviewInput, ReviewInputV2, ReviewMarket,
-};
+use crate::review::{self, Branch, Coverage, ReviewBar, ReviewInput, ReviewInputV2, ReviewMarket};
 use crate::score;
 use crate::watcher::mid_c;
 
@@ -123,23 +122,6 @@ struct Member {
 // ---------------------------------------------------------------------------------------------------------
 // State and events
 // ---------------------------------------------------------------------------------------------------------
-
-/// Write one `events` row and the matching JSONL line.
-fn event(
-    conn: &Connection,
-    log: &EventLog,
-    kind: &str,
-    candidate_id: i64,
-    payload: Value,
-    now: i64,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO events (ts, kind, candidate_id, payload) VALUES (?1, ?2, ?3, ?4)",
-        params![now, kind, candidate_id, payload.to_string()],
-    )?;
-    log.log(kind, Some(candidate_id), payload);
-    Ok(())
-}
 
 /// Move a candidate from `from` to `to` (refused if it is no longer in `from`), set its reason, attempt count
 /// (when given) and `retry_after_ts` (cleared unless given), and record a `candidate_state` event.
@@ -315,119 +297,6 @@ fn count_buys(conn: &Connection, id: i64) -> rusqlite::Result<i64> {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Decision rows
-// ---------------------------------------------------------------------------------------------------------
-
-/// One `policy_decisions` row being built.
-struct Row {
-    policy: Policy,
-    prefilter: Option<Result<(), &'static str>>,
-    buy: bool,
-    reason: String,
-    ticker: Option<String>,
-    side_mid_c: Option<f64>,
-    limit_c: Option<u32>,
-    size: Option<i64>,
-    review_id: Option<i64>,
-    trade_id: Option<i64>,
-    detail: Value,
-}
-
-impl Row {
-    fn new(policy: Policy) -> Row {
-        Row {
-            policy,
-            prefilter: None,
-            buy: false,
-            reason: String::new(),
-            ticker: None,
-            side_mid_c: None,
-            limit_c: None,
-            size: None,
-            review_id: None,
-            trade_id: None,
-            detail: json!({}),
-        }
-    }
-
-    /// The prefilter result and side mid of `view`.
-    fn seen(&mut self, view: &View) {
-        self.prefilter = Some(view.prefilter);
-        self.side_mid_c = view.side_mid_c;
-    }
-
-    /// End as `no_buy` with `reason`; `detail`'s keys are added to the row's detail.
-    fn no_buy(self, reason: impl Into<String>, detail: Value) -> Row {
-        self.end(false, reason.into(), detail)
-    }
-
-    /// End as a `buy` (reason `ok`) of trade `trade_id`.
-    fn bought(mut self, trade_id: i64, detail: Value) -> Row {
-        self.trade_id = Some(trade_id);
-        self.end(true, "ok".into(), detail)
-    }
-
-    fn end(mut self, buy: bool, reason: String, detail: Value) -> Row {
-        self.buy = buy;
-        self.reason = reason;
-        if let (Some(d), Some(extra)) = (self.detail.as_object_mut(), detail.as_object()) {
-            d.extend(extra.clone());
-        }
-        self
-    }
-}
-
-/// Write `row` for `cand` with its `policy_decision` event (and JSONL line), at `now`.
-fn record(deps: &Deps<'_>, cand: &Candidate, row: Row, now: i64) -> Result<()> {
-    let (prefilter_ok, prefilter_reason) = match row.prefilter {
-        Some(Ok(())) => (Some(true), None),
-        Some(Err(why)) => (Some(false), Some(why)),
-        None => (None, None),
-    };
-    let decision = if row.buy { "buy" } else { "no_buy" };
-    crate::db::with_tx(deps.conn, |tx| {
-        tx.execute(
-            "INSERT INTO policy_decisions (candidate_id, policy, ts, prefilter_ok, prefilter_reason, decision,
-                 reason, side, ticker, side_mid_c, limit_c, size, review_id, trade_id, detail_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                cand.id,
-                row.policy.as_str(),
-                now,
-                prefilter_ok,
-                prefilter_reason,
-                decision,
-                row.reason,
-                side_str(cand.direction),
-                row.ticker,
-                row.side_mid_c,
-                row.limit_c,
-                row.size,
-                row.review_id,
-                row.trade_id,
-                row.detail.to_string(),
-            ],
-        )?;
-        Ok(())
-    })?;
-    let payload = json!({
-        "policy": row.policy.as_str(), "decision": decision, "reason": row.reason,
-        "prefilter_ok": prefilter_ok, "prefilter_reason": prefilter_reason, "ticker": row.ticker,
-        "side_mid_c": row.side_mid_c, "limit_c": row.limit_c, "size": row.size,
-        "review_id": row.review_id, "trade_id": row.trade_id, "detail": row.detail,
-    });
-    event(
-        deps.conn,
-        deps.log,
-        "policy_decision",
-        cand.id,
-        payload,
-        now,
-    )?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------------------------------------------
 
@@ -500,6 +369,14 @@ pub async fn run_one(
                     Ok(FinalStatus::Requeued)
                 }
                 None => {
+                    // One row per policy, always: the policies that never decided record the error.
+                    let done = decided_policies(conn, candidate_id)?;
+                    for policy in Policy::ALL {
+                        if !done.contains(policy.as_str()) {
+                            let row = Row::new(policy).no_buy("error", json!({"error": msg}));
+                            record(deps.conn, deps.log, cand.id, cand.direction, row, now)?;
+                        }
+                    }
                     transition(
                         conn,
                         log,
@@ -540,12 +417,8 @@ async fn pipeline(
         // Nothing to decide on: every policy records it, and the candidate is done (not retried).
         for policy in todo {
             let detail = json!({"ticker": members[0].ticker});
-            record(
-                deps,
-                cand,
-                Row::new(policy).no_buy("market_unavailable", detail),
-                now_fn(),
-            )?;
+            let row = Row::new(policy).no_buy("market_unavailable", detail);
+            record(deps.conn, deps.log, cand.id, cand.direction, row, now_fn())?;
         }
         return Ok(count_buys(conn, id)?);
     };
@@ -559,6 +432,17 @@ async fn pipeline(
     if !searched {
         news::search_title(deps.http, conn, deps.log, deps.news, &best_market.title, id).await;
     }
+    // P0's run-1 prompt reports the search as run 1 did for a candidate with no kept articles.
+    let rss_ok: bool = conn.query_row(
+        "SELECT COALESCE((SELECT ok FROM searches WHERE candidate_id = ?1 ORDER BY id DESC LIMIT 1), 0)",
+        [id],
+        |r| r.get(0),
+    )?;
+    let coverage = Coverage {
+        rss_ok: u32::from(rss_ok),
+        rss_failed: u32::from(!rss_ok),
+        ..Coverage::default()
+    };
 
     let input = build_input(conn, cand, &members, &markets, now_fn())?;
     let mut first = Some(markets);
@@ -568,8 +452,11 @@ async fn pipeline(
             Some(m) => m,
             None => fetch_markets(deps, &tickers).await?,
         };
-        let row = run_policy(deps, llm, cand, &members, &input, policy, markets, now_fn).await?;
-        record(deps, cand, row, now_fn())?;
+        let row = run_policy(
+            deps, llm, cand, &members, &input, &coverage, policy, markets, now_fn,
+        )
+        .await?;
+        record(deps.conn, deps.log, cand.id, cand.direction, row, now_fn())?;
     }
     Ok(count_buys(conn, id)?)
 }
@@ -629,6 +516,7 @@ async fn run_policy(
     cand: &Candidate,
     members: &[Member],
     input: &ReviewInputV2,
+    coverage: &Coverage,
     policy: Policy,
     mut markets: HashMap<String, Market>,
     now_fn: &dyn Fn() -> i64,
@@ -640,7 +528,7 @@ async fn run_policy(
         return Ok(row.no_buy("market_unavailable", unavailable()));
     };
     let mut v = view(cand, best, m, now_fn());
-    row.seen(&v);
+    row.seen(v.prefilter, v.side_mid_c);
     if let Some(why) = v.stale.take() {
         return Ok(row.no_buy("stale", why));
     }
@@ -655,7 +543,7 @@ async fn run_policy(
                 return Ok(row.no_buy("cap_skipped:search_pressure", json!({})));
             }
             let started = now_fn();
-            match review(llm, deps.conn, cand, members, input, kind).await {
+            match review(llm, deps.conn, cand, members, input, coverage, kind).await {
                 Ok(r) => {
                     row.review_id = Some(r.review_id);
                     row.detail = json!({"review": r.detail});
@@ -675,7 +563,7 @@ async fn run_policy(
                 return Ok(row.no_buy("market_unavailable", unavailable()));
             };
             v = view(cand, best, m, now_fn());
-            row.seen(&v);
+            row.seen(v.prefilter, v.side_mid_c);
             if let Some(mut why) = v.stale.take() {
                 why["review_s"] = json!(now_fn() - started);
                 return Ok(row.no_buy("stale", why));
@@ -694,6 +582,27 @@ async fn run_policy(
         // `decide` only buys on a review naming a member ticker.
         Some(_) => review_ticker.unwrap_or_else(|| best.ticker.clone()),
     };
+    row.ticker = Some(ticker.clone());
+    // The prefilter and the margin were checked on the best member; a filtered policy buying another member
+    // checks them again on that member's own price, close time and largest print (P0 has no prefilter).
+    if policy.uses_prefilter() && ticker != best.ticker {
+        let chosen = members
+            .iter()
+            .find(|m| m.ticker == ticker)
+            .expect("decide only buys a member ticker");
+        let Some(m) = markets.get(&ticker) else {
+            return Ok(row.no_buy("market_unavailable", json!({"ticker": ticker})));
+        };
+        let cv = view(cand, chosen, m, now_fn());
+        row.seen(cv.prefilter, cv.side_mid_c);
+        let limit = cv.side_mid_c.map(policy::limit_c).unwrap_or(99);
+        if let Err(reason) = policy::decide(policy, cv.prefilter, outcome.as_ref(), limit) {
+            return Ok(row.no_buy(
+                reason.as_string(),
+                json!({"best_member_passed": true, "best_ticker": best.ticker}),
+            ));
+        }
+    }
     open_trade(deps, cand, row, &ticker, &markets, now_fn).await
 }
 
@@ -707,6 +616,19 @@ async fn open_trade(
     now_fn: &dyn Fn() -> i64,
 ) -> Result<Row> {
     row.ticker = Some(ticker.to_string());
+    // A retried candidate whose earlier attempt opened this policy's trade but did not record the row: the
+    // trade stands, the book is not touched again.
+    let existing: Option<i64> = deps
+        .conn
+        .query_row(
+            "SELECT id FROM paper_trades WHERE candidate_id = ?1 AND policy = ?2 ORDER BY id LIMIT 1",
+            params![cand.id, row.policy.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(trade_id) = existing {
+        return Ok(row.bought(trade_id, json!({"reused_trade": true})));
+    }
     let Some(side_mid) = markets
         .get(ticker)
         .and_then(current_mid)
@@ -774,13 +696,15 @@ struct Reviewed {
 }
 
 /// Run the `kind` review. P0's `bars_v1` is the run-1 prompt with no articles (what run 1 sent when it kept
-/// none): branch `unexplained`, empty verdicts and coverage, no evidence fingerprint.
+/// none): branch `unexplained`, no verdicts, `coverage` from the one Bing request (nothing kept or dropped),
+/// no evidence fingerprint.
 async fn review(
     llm: &Llm<'_>,
     conn: &Connection,
     cand: &Candidate,
     members: &[Member],
     input: &ReviewInputV2,
+    coverage: &Coverage,
     kind: ReviewKind,
 ) -> Result<Reviewed, LlmError> {
     let tickers = member_tickers(members);
@@ -795,7 +719,7 @@ async fn review(
                 bars: input.bars.clone(),
                 verdicts: Vec::new(),
                 relevant_articles: Vec::new(),
-                coverage: Coverage::default(),
+                coverage: coverage.clone(),
                 evidence_fp: String::new(),
             };
             let r = review::review_v1(llm, conn, cand.id, &v1).await?;

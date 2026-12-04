@@ -155,8 +155,17 @@ fn v1(decision: &str, ticker: Option<&str>) -> Value {
 
 /// A v2 (P2 / P3) answer.
 fn v2(decision: &str, probability: f64) -> Value {
+    v2_on(
+        decision,
+        probability,
+        if decision == "buy" { Some("M-1") } else { None },
+    )
+}
+
+/// A v2 answer naming `ticker`.
+fn v2_on(decision: &str, probability: f64, ticker: Option<&str>) -> Value {
     json!({"explained_by_public_info": false, "explaining_sources": [], "other_sources": [],
-           "decision": decision, "side": "yes", "ticker": if decision == "buy" { json!("M-1") } else { Value::Null },
+           "decision": decision, "side": "yes", "ticker": ticker,
            "probability": probability, "reason": "nothing public explains it"})
 }
 
@@ -249,17 +258,24 @@ fn market(ticker: &str, bid: f64, ask: f64) -> Value {
 
 /// `GET /markets?tickers=...` with M-1 at `bid`/`ask` (M-1 left out when `None`).
 async fn mount_markets(fx: &Fx, m1: Option<(f64, f64)>) {
-    let mut markets = vec![market("M-2", 44.0, 46.0)];
+    mount_markets_with(fx, m1, (44.0, 46.0), None).await;
+}
+
+/// [`mount_markets`] with M-2 at `m2` (bid, ask), answered at most `times` times when given.
+async fn mount_markets_with(fx: &Fx, m1: Option<(f64, f64)>, m2: (f64, f64), times: Option<u64>) {
+    let mut markets = vec![market("M-2", m2.0, m2.1)];
     if let Some((bid, ask)) = m1 {
         markets.insert(0, market("M-1", bid, ask));
     }
-    Mock::given(method("GET"))
+    let m = Mock::given(method("GET"))
         .and(path("/markets"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(json!({"cursor": "", "markets": markets})),
-        )
-        .mount(&fx.srv)
-        .await;
+        );
+    match times {
+        Some(n) => m.up_to_n_times(n).mount(&fx.srv).await,
+        None => m.mount(&fx.srv).await,
+    }
 }
 
 /// The paper ledger's market and book reads; `expect` is how many book reads the test expects. The book's
@@ -626,6 +642,16 @@ async fn p0_uses_run_1_prompt_and_medium_effort() {
     assert_eq!(body["output_config"]["effort"], "medium");
     assert_eq!(body["model"], "claude-sonnet-5-5");
     assert!(body.get("tools").is_none());
+    // The run-1 coverage block says the one Bing request succeeded and nothing was kept or dropped.
+    let user = body["messages"][0]["content"].as_str().unwrap();
+    for part in [
+        "\"rss_ok\": 1",
+        "\"rss_failed\": 0",
+        "\"articles_kept\": 0",
+        "\"fallback_used\": false",
+    ] {
+        assert!(user.contains(part), "{part} in {user}");
+    }
     // P0's buy is the run-1 book walk: up to 25 contracts at no more than 92 c.
     let (contracts, decision): (i64, String) = fx
         .conn
@@ -752,9 +778,183 @@ async fn transient_error_requeues_with_backoff_then_fails() {
         ),
         4
     );
+    // The final failure still gives every policy its row.
     assert_eq!(
-        count(&fx.conn, "SELECT COUNT(*) FROM policy_decisions"),
-        0,
-        "no policy decided on a failed fetch"
+        decisions(&fx.conn),
+        vec![
+            d("P0", "no_buy", "error"),
+            d("P1", "no_buy", "error"),
+            d("P2", "no_buy", "error"),
+            d("P3", "no_buy", "error"),
+        ]
     );
+}
+
+#[tokio::test]
+async fn non_best_ticker_is_refiltered_before_buy() {
+    let fx = fx().await;
+    // The best member passes the prefilter (side mid 62); M-2's side mid is 90.
+    mount_markets_with(&fx, Some((60.0, 64.0)), (89.0, 91.0), None).await;
+    mount_paper(&fx, 1).await;
+    mount_rss(&fx).await;
+    let seen = mount_sonnet(
+        &fx,
+        Some(v1("no_buy", None)),
+        Some(v2_on("buy", 0.99, Some("M-2"))),
+        Some(v2_on("buy", 0.99, Some("M-2"))),
+        None,
+    )
+    .await;
+
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    assert_eq!(
+        decisions(&fx.conn),
+        vec![
+            d("P0", "no_buy", "sonnet_no_buy"),
+            d("P1", "buy", "ok"),
+            d("P2", "no_buy", "prefilter:side_price"),
+            d("P3", "no_buy", "prefilter:side_price"),
+        ]
+    );
+    assert_eq!(kinds(&seen), vec!["P0", "P2", "P3"]);
+    let (ticker, ok, mid, detail): (String, bool, f64, String) = fx
+        .conn
+        .query_row(
+            "SELECT ticker, prefilter_ok, side_mid_c, detail_json FROM policy_decisions WHERE policy = 'P2'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    let detail: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!((ticker.as_str(), ok, mid), ("M-2", false, 90.0));
+    assert_eq!(detail["best_member_passed"], true, "{detail}");
+    assert_eq!(
+        count(
+            &fx.conn,
+            "SELECT COUNT(*) FROM paper_trades WHERE policy IN ('P2', 'P3')"
+        ),
+        0
+    );
+}
+
+/// `(id, ts, decision, reason, trade_id)` of a policy's row.
+type RowKey = (i64, i64, String, String, Option<i64>);
+
+fn row_of(conn: &Connection, policy: &str) -> RowKey {
+    conn.query_row(
+        "SELECT id, ts, decision, reason, trade_id FROM policy_decisions WHERE policy = ?1",
+        [policy],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn retry_resumes_without_duplicate_rows_or_trades() {
+    let fx = fx().await;
+    // /markets reads: the start (P0's snapshot), after P0's review, P1, P2; the fifth (after P2's review) fails.
+    mount_markets_with(&fx, Some((60.0, 64.0)), (44.0, 46.0), Some(4)).await;
+    Mock::given(method("GET"))
+        .and(path("/markets"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&fx.srv)
+        .await;
+    mount_paper(&fx, 1).await;
+    mount_rss(&fx).await;
+    mount_sonnet(
+        &fx,
+        Some(v1("no_buy", None)),
+        Some(v2("buy", 0.80)),
+        Some(v2("no_buy", 0.50)),
+        None,
+    )
+    .await;
+
+    assert_eq!(run(&fx).await, FinalStatus::Requeued);
+    assert_eq!(
+        decisions(&fx.conn),
+        vec![d("P0", "no_buy", "sonnet_no_buy"), d("P1", "buy", "ok")]
+    );
+    let (p0, p1) = (row_of(&fx.conn, "P0"), row_of(&fx.conn, "P1"));
+
+    // Kalshi is back; the retry decides P2 and P3 only.
+    fx.srv.reset().await;
+    fx.clock.store(NOW + 60, Ordering::SeqCst);
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_paper(&fx, 1).await;
+    mount_rss(&fx).await;
+    let seen = mount_sonnet(
+        &fx,
+        Some(v1("no_buy", None)),
+        Some(v2("buy", 0.80)),
+        Some(v2("no_buy", 0.50)),
+        None,
+    )
+    .await;
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    assert_eq!(kinds(&seen), vec!["P2", "P3"], "P0 is not reviewed again");
+    assert_eq!(
+        decisions(&fx.conn),
+        vec![
+            d("P0", "no_buy", "sonnet_no_buy"),
+            d("P1", "buy", "ok"),
+            d("P2", "buy", "ok"),
+            d("P3", "no_buy", "sonnet_no_buy"),
+        ]
+    );
+    assert_eq!(row_of(&fx.conn, "P0"), p0, "P0's row is not rewritten");
+    assert_eq!(row_of(&fx.conn, "P1"), p1, "P1's row is not rewritten");
+    assert_eq!(
+        count(
+            &fx.conn,
+            "SELECT COUNT(*) FROM paper_trades WHERE policy = 'P1'"
+        ),
+        1
+    );
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 2);
+    assert_eq!(
+        count(
+            &fx.conn,
+            "SELECT COUNT(*) FROM searches WHERE candidate_id = 1"
+        ),
+        1,
+        "the Bing request is not repeated"
+    );
+    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=2".into())));
+}
+
+#[tokio::test]
+async fn existing_trade_is_not_filled_again() {
+    let fx = fx().await;
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_paper(&fx, 2).await;
+    mount_rss(&fx).await;
+    mount_sonnet(
+        &fx,
+        Some(v1("no_buy", None)),
+        Some(v2("buy", 0.80)),
+        Some(v2("no_buy", 0.50)),
+        None,
+    )
+    .await;
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    let trade = row_of(&fx.conn, "P1").4;
+    assert!(trade.is_some());
+
+    // An attempt that opened P1's trade but lost its row before recording it: the retry must not buy again.
+    fx.conn
+        .execute_batch(
+            "DELETE FROM policy_decisions WHERE policy = 'P1';
+             UPDATE candidates SET status = 'queued' WHERE id = 1;",
+        )
+        .unwrap();
+    fx.srv.reset().await;
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_paper(&fx, 0).await;
+    let seen = mount_sonnet(&fx, None, None, None, None).await;
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    assert!(kinds(&seen).is_empty());
+    let p1 = row_of(&fx.conn, "P1");
+    assert_eq!((p1.2.as_str(), p1.4), ("buy", trade));
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 2);
 }
