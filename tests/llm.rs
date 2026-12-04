@@ -4,7 +4,7 @@ use informed_pit::config::Settings;
 use informed_pit::db;
 use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
-use informed_pit::llm::{Llm, LlmError, Model};
+use informed_pit::llm::{web_fetch_tool, web_search_tool, CallOpts, Llm, LlmError, Model};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -550,4 +550,283 @@ async fn network_failure_is_not_retried_and_records_the_estimate() {
         .filter(|l| l.contains("\"kind\":\"http\""))
         .count();
     assert_eq!(attempts, 1);
+}
+
+// ---- server tools, effort, pause_turn, search metering ----
+
+fn tool_opts(max_uses: u32) -> CallOpts {
+    CallOpts {
+        tools: vec![web_search_tool(max_uses), web_fetch_tool(3, 20_000)],
+        effort: Some("high"),
+        search_max_uses: max_uses,
+    }
+}
+
+async fn tool_call(
+    l: &Llm<'_>,
+    model: Model,
+    max_tokens: u32,
+    opts: &CallOpts,
+) -> Result<(Value, informed_pit::llm::CallMeta), LlmError> {
+    l.tool_json_call(
+        model,
+        "test",
+        Some(5),
+        "sys prompt",
+        "user prompt",
+        max_tokens,
+        opts,
+    )
+    .await
+}
+
+fn body_of(req: &wiremock::Request) -> Value {
+    serde_json::from_slice(&req.body).unwrap()
+}
+
+#[tokio::test]
+async fn tool_call_sends_tools_effort_and_no_format() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        reply("claude-sonnet-5-5", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
+    )
+    .await;
+    let f = fx();
+    let (v, _) = tool_call(&llm(&f, &server), Model::Sonnet, 500, &tool_opts(4))
+        .await
+        .unwrap();
+    assert_eq!(v, json!({"answer":"hi"}));
+
+    let req = only_request(&server).await;
+    let body = body_of(&req);
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(
+        tools[0],
+        json!({"type":"web_search_20260209","name":"web_search","max_uses":4})
+    );
+    assert_eq!(
+        tools[1],
+        json!({"type":"web_fetch_20260209","name":"web_fetch","max_uses":3,"max_content_tokens":20000})
+    );
+    assert_eq!(body["output_config"]["effort"], "high");
+    assert!(body["output_config"].get("format").is_none());
+    assert!(body.get("tool_choice").is_none());
+    assert_eq!(body["thinking"], json!({"type":"adaptive"}));
+    assert_eq!(body["fallbacks"], "default");
+    assert_eq!(
+        req.headers.get("anthropic-beta").unwrap().to_str().unwrap(),
+        "server-side-fallback-2026-07-01"
+    );
+}
+
+#[tokio::test]
+async fn tool_call_prices_searches_from_usage() {
+    let server = MockServer::start().await;
+    let mut body = reply(
+        "claude-sonnet-5-5",
+        r#"{"answer":"hi"}"#,
+        "end_turn",
+        1_000,
+        200,
+    );
+    body["usage"]["server_tool_use"] = json!({"web_search_requests": 3});
+    mount(&server, body).await;
+    let f = fx();
+    let (_, meta) = tool_call(&llm(&f, &server), Model::Sonnet, 500, &tool_opts(4))
+        .await
+        .unwrap();
+    // 1000 in at $2/MTok + 200 out at $10/MTok, plus 3 searches at $0.01.
+    let expected = 0.002 + 0.002 + 0.03;
+    assert!((meta.cost_usd - expected).abs() < 1e-9, "{}", meta.cost_usd);
+    assert_eq!(meta.search_count, 3);
+    let (searches, resume, cost): (i64, i64, f64) = f
+        .conn
+        .query_row(
+            "SELECT search_count, resume_index, cost_usd FROM llm_calls",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((searches, resume), (3, 0));
+    assert!((cost - expected).abs() < 1e-9, "{cost}");
+}
+
+#[tokio::test]
+async fn tool_call_parses_last_text_block() {
+    let server = MockServer::start().await;
+    let mut body = reply("claude-sonnet-5-5", "unused", "end_turn", 10, 5);
+    body["content"] = json!([
+        {"type": "text", "text": "Searching..."},
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+         "input": {"query": "q"}},
+        {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
+         "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},
+        {"type": "text", "text": r#"{"answer":"final"}"#}
+    ]);
+    mount(&server, body).await;
+    let f = fx();
+    let (v, meta) = tool_call(&llm(&f, &server), Model::Sonnet, 500, &tool_opts(4))
+        .await
+        .unwrap();
+    assert_eq!(v, json!({"answer":"final"}));
+    // No usage.server_tool_use: nothing billed for searches.
+    assert_eq!(meta.search_count, 0);
+}
+
+#[tokio::test]
+async fn tool_call_resumes_pause_turn_once() {
+    let server = MockServer::start().await;
+    let mut paused = reply("claude-sonnet-5-5", "unused", "pause_turn", 100, 10);
+    paused["content"] = json!([
+        {"type": "text", "text": "Looking."},
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+         "input": {"query": "q"}}
+    ]);
+    paused["usage"]["server_tool_use"] = json!({"web_search_requests": 1});
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(paused.clone()))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let mut done = reply(
+        "claude-sonnet-5-5",
+        r#"{"answer":"done"}"#,
+        "end_turn",
+        200,
+        20,
+    );
+    done["usage"]["server_tool_use"] = json!({"web_search_requests": 2});
+    mount(&server, done).await;
+
+    let f = fx();
+    let (v, meta) = tool_call(&llm(&f, &server), Model::Sonnet, 500, &tool_opts(4))
+        .await
+        .unwrap();
+    assert_eq!(v, json!({"answer":"done"}));
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    let first = body_of(&reqs[0]);
+    let second = body_of(&reqs[1]);
+    assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+    // The resume is the same request plus the assistant's full content; no extra user text.
+    let msgs = second["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0], first["messages"][0]);
+    assert_eq!(
+        msgs[1],
+        json!({"role":"assistant","content": paused["content"]})
+    );
+    assert_eq!(second["tools"], first["tools"]);
+
+    assert_eq!(meta.call_ids.len(), 2);
+    assert_eq!(meta.call_id, meta.call_ids[1]);
+    assert_eq!(meta.search_count, 3);
+    assert_eq!(meta.usage.input_tokens, 300);
+    let mut stmt = f
+        .conn
+        .prepare("SELECT id, resume_index, search_count, status FROM llm_calls ORDER BY id")
+        .unwrap();
+    let got: Vec<(i64, i64, i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (meta.call_ids[0], 0, 1, "pause_turn".to_string()),
+            (meta.call_ids[1], 1, 2, "ok".to_string()),
+        ]
+    );
+    let total: f64 = f
+        .conn
+        .query_row("SELECT SUM(cost_usd) FROM llm_calls", [], |r| r.get(0))
+        .unwrap();
+    assert!((meta.cost_usd - total).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn tool_call_gives_up_after_three_resumes() {
+    let server = MockServer::start().await;
+    let mut paused = reply("claude-sonnet-5-5", "unused", "pause_turn", 10, 5);
+    paused["content"] = json!([{"type": "text", "text": "Still looking."}]);
+    mount(&server, paused).await;
+    let f = fx();
+    let err = tool_call(&llm(&f, &server), Model::Sonnet, 500, &tool_opts(4))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::PauseLimit), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "server tool loop did not finish after 3 resumes"
+    );
+    // One original request plus three resumes, each its own row.
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 4);
+    let last = body_of(&reqs[3]);
+    assert_eq!(last["messages"].as_array().unwrap().len(), 2);
+    let idx: Vec<i64> = f
+        .conn
+        .prepare("SELECT resume_index FROM llm_calls ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(idx, vec![0, 1, 2, 3]);
+}
+
+#[tokio::test]
+async fn haiku_tool_call_never_sends_effort() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        reply("claude-haiku-5-5", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
+    )
+    .await;
+    let f = fx();
+    tool_call(&llm(&f, &server), Model::Haiku, 500, &tool_opts(2))
+        .await
+        .unwrap();
+    let body = body_of(&only_request(&server).await);
+    assert_eq!(body["thinking"], json!({"type":"disabled"}));
+    assert!(body.get("output_config").is_none());
+    assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn reserve_counts_search_max_uses() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        reply("claude-sonnet-5-5", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
+    )
+    .await;
+    let f = fx();
+    let settings = Settings::from_lookup(|k| match k {
+        "ANTHROPIC_API_KEY" => Some(KEY.to_string()),
+        "PIT_DAILY_USD_CAP" => Some("0.05".to_string()),
+        _ => None,
+    });
+    let l = Llm::new(&f.http, &f.conn, &f.log, &settings, &server.uri());
+    // Sonnet at max_tokens 2000 reserves about $0.02: alone it fits under $0.05 ...
+    let no_search = CallOpts {
+        tools: vec![web_fetch_tool(3, 20_000)],
+        ..CallOpts::default()
+    };
+    tool_call(&l, Model::Sonnet, 2_000, &no_search)
+        .await
+        .unwrap();
+    // ... but 4 reserved searches ($0.04) on top pass the cap before any request is sent.
+    let before = server.received_requests().await.unwrap().len();
+    let err = tool_call(&l, Model::Sonnet, 2_000, &tool_opts(4))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::CapHit { scope: "day" }), "{err:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
+    assert_eq!(rows(&f.conn), 1);
 }
