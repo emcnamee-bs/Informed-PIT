@@ -298,6 +298,7 @@ pub fn on_score(
             "INSERT INTO candidate_markets (candidate_id, ticker, score_json) VALUES (?1, ?2, ?3)",
             params![id, ticker, score_json(ticker, s, flow).to_string()],
         )?;
+        crate::labels::schedule(tx, id, move_start_min)?;
         Ok((Outcome::NewCandidate(id), "new_candidate"))
     })?;
 

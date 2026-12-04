@@ -9,6 +9,7 @@ pub mod hostguard;
 pub mod http;
 pub mod investigate;
 pub mod kalshi;
+pub mod labels;
 pub mod llm;
 pub mod news;
 pub mod paper;
