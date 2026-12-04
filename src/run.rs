@@ -21,6 +21,7 @@
 //!
 //! The HTTP layer (and its per-service rate gates) is shared by all three tasks.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -36,6 +37,7 @@ use crate::features::{self, OrderFlow};
 use crate::http::Http;
 use crate::investigate::{self, Deps, FinalStatus};
 use crate::news::NewsEndpoints;
+use crate::policy::Policy;
 use crate::universe::UniverseRules;
 use crate::{candidates, db, kalshi, llm, paper, score, status, universe, watcher};
 
@@ -456,14 +458,18 @@ fn bootstrap_ci(clusters: &[(&str, f64, f64)]) -> (f64, f64) {
     (at(0.025), at(0.975))
 }
 
-/// Settled trades with `settled_ts < until`, oldest first.
-pub fn settled_trades(conn: &Connection, until: i64) -> rusqlite::Result<Vec<SettledTrade>> {
+/// Settled trades with `settled_ts < until`, oldest first; only `policy`'s when given, else every policy's.
+pub fn settled_trades(
+    conn: &Connection,
+    policy: Option<Policy>,
+    until: i64,
+) -> rusqlite::Result<Vec<SettledTrade>> {
     let mut stmt = conn.prepare(
         "SELECT p.event_ticker, p.contracts, s.pnl_c, s.result NOT IN ('yes', 'no') FROM settlements s
          JOIN paper_trades p ON p.id = s.trade_id
-         WHERE s.settled_ts < ?1 ORDER BY s.settled_ts, s.id",
+         WHERE s.settled_ts < ?1 AND (?2 IS NULL OR p.policy = ?2) ORDER BY s.settled_ts, s.id",
     )?;
-    let rows = stmt.query_map([until], |r| {
+    let rows = stmt.query_map(params![until, policy.map(Policy::as_str)], |r| {
         Ok(SettledTrade {
             event_ticker: r.get(0)?,
             contracts: r.get(1)?,
@@ -474,11 +480,20 @@ pub fn settled_trades(conn: &Connection, until: i64) -> rusqlite::Result<Vec<Set
     rows.collect()
 }
 
-/// The verdict on everything settled so far; final (not provisional) once the run is [`Phase::Finished`].
-pub fn load_verdict(conn: &Connection, now: i64) -> rusqlite::Result<Verdict> {
-    let mut v = verdict(&settled_trades(conn, i64::MAX)?);
+/// The verdict on everything `policy` has settled so far; final (not provisional) once the run is
+/// [`Phase::Finished`].
+pub fn load_verdict(conn: &Connection, policy: Policy, now: i64) -> rusqlite::Result<Verdict> {
+    let mut v = verdict(&settled_trades(conn, Some(policy), i64::MAX)?);
     v.provisional = phase(conn, now)? != Phase::Finished;
     Ok(v)
+}
+
+/// [`load_verdict`] for every policy.
+pub fn load_verdicts(conn: &Connection, now: i64) -> rusqlite::Result<BTreeMap<Policy, Verdict>> {
+    Policy::ALL
+        .into_iter()
+        .map(|p| Ok((p, load_verdict(conn, p, now)?)))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------------------

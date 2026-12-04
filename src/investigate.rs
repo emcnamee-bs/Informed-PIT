@@ -37,6 +37,7 @@ use crate::news::article::{self, KeptArticle};
 use crate::news::{self, NewsEndpoints};
 use crate::paper::{self, OpenOutcome};
 use crate::phrases::{self, MarketContext, PhraseError, MIN_VALID};
+use crate::policy::Policy;
 use crate::review::{
     self, branch_str, final_decision, side_str, Coverage, RelevantArticle, ReviewBar, ReviewInput,
     ReviewMarket, ReviewVerdict,
@@ -725,16 +726,18 @@ async fn pipeline(
             json!({"ticker": ticker}),
         ));
     }
-    let opened = paper::open_outcome(
-        &deps.kalshi(),
-        conn,
-        log,
-        id,
-        &ticker,
-        cand.direction,
-        now_fn(),
-    )
-    .await?;
+    // Run-1 semantics until the per-policy investigator (Task 9) replaces this call.
+    let request = paper::OpenRequest {
+        policy: Policy::P0,
+        candidate_id: id,
+        ticker: &ticker,
+        side: cand.direction,
+        target: 25,
+        max_price_c: 92,
+        max_open_per_event: 1,
+        now: now_fn(),
+    };
+    let opened = paper::open_outcome(&deps.kalshi(), conn, log, &request).await?;
     Ok(match opened {
         OpenOutcome::Opened(trade_id) => Ended::new(
             FinalStatus::Bought,

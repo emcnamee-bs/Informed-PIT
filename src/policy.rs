@@ -28,7 +28,7 @@ pub const PROB_MARGIN: f64 = 0.05;
 /// Tolerance for float comparisons at exact boundaries (0.65 + 0.05 is 0.7000000000000001).
 const EPS: f64 = 1e-9;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Policy {
     P0,
     P1,

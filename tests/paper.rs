@@ -4,7 +4,8 @@ use informed_pit::db;
 use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
 use informed_pit::kalshi::{taker_fee_cents, Client, OrderBook, Side};
-use informed_pit::paper::{open_with, settle_due_with, walk_book};
+use informed_pit::paper::{open_with, settle_due_with, walk_book, OpenRequest};
+use informed_pit::policy::Policy;
 use rusqlite::Connection;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -57,6 +58,16 @@ fn walk_none_when_all_above_92() {
     assert_eq!(f.contracts, 0);
     assert_eq!(f.cost_c, 0);
     assert!(f.levels.is_empty());
+}
+
+#[test]
+fn limit_fill_takes_only_levels_at_or_below_limit() {
+    // No bids 40/35/30 are yes asks 60/65/70; a limit of 65 stops before the 70 level.
+    let b = book(&[], &[(40, 10), (35, 10), (30, 50)]);
+    let f = walk_book(&b, Side::Yes, 25, 65);
+    assert_eq!(f.contracts, 20);
+    assert_eq!(f.levels, vec![(60, 10), (65, 10)]);
+    assert_eq!(f.cost_c, 600 + 650);
 }
 
 #[test]
@@ -151,8 +162,30 @@ async fn open_trade(
     ticker: &str,
     side: Side,
 ) -> anyhow::Result<Option<i64>> {
+    // Run-1 semantics: P0, 25 contracts, 92c, one open trade per event.
+    open_for(fx, Policy::P0, candidate_id, ticker, side, 1).await
+}
+
+async fn open_for(
+    fx: &Fx,
+    policy: Policy,
+    candidate_id: i64,
+    ticker: &str,
+    side: Side,
+    max_open_per_event: i64,
+) -> anyhow::Result<Option<i64>> {
     let client = Client::with_base(&fx.http, &fx.server.uri());
-    open_with(&client, &fx.conn, &fx.log, candidate_id, ticker, side, NOW).await
+    let req = OpenRequest {
+        policy,
+        candidate_id,
+        ticker,
+        side,
+        target: 25,
+        max_price_c: 92,
+        max_open_per_event,
+        now: NOW,
+    };
+    open_with(&client, &fx.conn, &fx.log, &req).await
 }
 
 fn log_text(fx: &Fx) -> String {
@@ -241,7 +274,7 @@ async fn second_trade_same_event_refused() {
         .unwrap()
         .is_none());
     assert_eq!(trade_count(&fx.conn), 1);
-    assert!(log_text(&fx).contains("event_has_open_trade"));
+    assert!(log_text(&fx).contains("event_exposure"));
 }
 
 #[tokio::test]
@@ -436,4 +469,82 @@ async fn failed_market_fetch_is_a_settlement_error() {
         )
         .unwrap();
     assert_eq!(errors, 1);
+}
+
+#[tokio::test]
+async fn third_open_trade_in_event_refused_per_policy() {
+    let fx = fx().await;
+    for t in ["M-1", "M-2", "M-3"] {
+        mock_market(&fx.server, t, "EV-A", NOW + 3600, "").await;
+        mock_book(&fx.server, t, &[(40, 30)]).await;
+    }
+    let cap = 2;
+    for (cand, t) in [(1, "M-1"), (2, "M-2")] {
+        assert!(open_for(&fx, Policy::P1, cand, t, Side::Yes, cap)
+            .await
+            .unwrap()
+            .is_some());
+    }
+    // P1 already holds 2 open trades in EV-A: the third is refused.
+    assert!(open_for(&fx, Policy::P1, 3, "M-3", Side::Yes, cap)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(trade_count(&fx.conn), 2);
+    let log = log_text(&fx);
+    assert!(log.contains("event_exposure"));
+    assert!(log.contains("\"policy\":\"P1\""));
+    // P2 has its own exposure on the same event and still opens.
+    let id = open_for(&fx, Policy::P2, 3, "M-3", Side::Yes, cap)
+        .await
+        .unwrap()
+        .expect("P2 opens on the same event");
+    let policy: String = fx
+        .conn
+        .query_row("SELECT policy FROM paper_trades WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(policy, "P2");
+    let p1_open: i64 = fx
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM paper_trades WHERE policy = 'P1' AND status = 'open'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(p1_open, 2);
+}
+
+#[tokio::test]
+async fn settlement_fetches_each_ticker_once() {
+    let fx = fx().await;
+    mock_market(&fx.server, "M-1", "EV-A", NOW + 3600, "").await;
+    mock_book(&fx.server, "M-1", &[(40, 30)]).await;
+    // Two policies hold a trade on the same market.
+    for (policy, cand) in [(Policy::P1, 1), (Policy::P2, 2)] {
+        open_for(&fx, policy, cand, "M-1", Side::Yes, 2)
+            .await
+            .unwrap()
+            .expect("opened");
+    }
+    let server = MockServer::start().await;
+    mock_market(&server, "M-1", "EV-A", NOW + 3600, "yes").await;
+    assert_eq!(settle(&fx, &server, NOW + 3601).await, 2);
+    let gets = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/markets/M-1")
+        .count();
+    assert_eq!(gets, 1, "one market read for both trades");
+    let n: i64 = fx
+        .conn
+        .query_row("SELECT COUNT(*) FROM settlements", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 2, "one settlement row per trade");
+    let settled_logs = log_text(&fx).matches("paper_settled").count();
+    assert_eq!(settled_logs, 2);
 }

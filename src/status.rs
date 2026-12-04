@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use crate::config::Settings;
 use crate::llm::Model;
 use crate::news::newsapi;
+use crate::policy::Policy;
 use crate::run::{self, day_start, utc_date, Phase, DAY_S, KV_DEDUP_PREFIX, KV_HB_PREFIX};
 
 const HOUR_S: i64 = 3600;
@@ -232,7 +233,7 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
     while d <= last {
         let day_end = (d + DAY_S).min(last + 1);
         let f = funnel(conn, (start, end), d, d + DAY_S)?;
-        let settled = run::settled_trades(conn, day_end)?;
+        let settled = run::settled_trades(conn, Some(Policy::P3), day_end)?;
         let v = run::verdict(&settled);
         // Voids are not wins or losses (ruling R21).
         let decided: Vec<_> = settled.iter().filter(|t| !t.void).collect();
@@ -322,7 +323,7 @@ pub fn build(conn: &Connection, settings: &Settings, now: i64) -> Result<Value> 
         Some(w) => funnel(conn, w, i64::MIN, i64::MAX)?,
         None => json!({"math_pit": 0, "to_sonnet": 0, "paper_buys": 0}),
     };
-    let verdict = run::load_verdict(conn, now)?;
+    let verdict = run::load_verdict(conn, Policy::P3, now)?;
     Ok(json!({
         "phase": phase.as_str(),
         "day": day,

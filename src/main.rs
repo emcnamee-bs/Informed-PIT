@@ -191,7 +191,11 @@ fn report_cmd(candidate_id: i64, json: bool) -> Result<()> {
 fn verdict_cmd() -> Result<()> {
     let settings = config::Settings::from_env();
     let conn = open_db(&settings)?;
-    let v = run::load_verdict(&conn, now())?;
+    // JSON object keyed "P0".."P3".
+    let v: std::collections::BTreeMap<&str, _> = run::load_verdicts(&conn, now())?
+        .into_iter()
+        .map(|(p, v)| (p.as_str(), v))
+        .collect();
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
 }

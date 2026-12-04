@@ -12,6 +12,7 @@ use informed_pit::http::Http;
 use informed_pit::investigate::Deps;
 use informed_pit::kalshi::Client;
 use informed_pit::news::NewsEndpoints;
+use informed_pit::policy::Policy;
 use informed_pit::run::{self, Phase, SettledTrade};
 use informed_pit::universe::UniverseRules;
 use informed_pit::{report, status};
@@ -73,13 +74,25 @@ fn review(conn: &Connection, candidate_id: i64, branch: &str, ts: i64) {
     .unwrap();
 }
 
-/// An open paper trade; returns its id.
+/// An open P0 paper trade; returns its id.
 fn trade(conn: &Connection, candidate_id: i64, event: &str, contracts: i64, opened: i64) -> i64 {
+    trade_for(conn, "P0", candidate_id, event, contracts, opened)
+}
+
+/// An open paper trade for `policy`; returns its id.
+fn trade_for(
+    conn: &Connection,
+    policy: &str,
+    candidate_id: i64,
+    event: &str,
+    contracts: i64,
+    opened: i64,
+) -> i64 {
     conn.execute(
         "INSERT INTO paper_trades (candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
                                    levels_json, close_ts, opened_ts)
-         VALUES (?1, 'P0', ?2, ?2 || '-M', 'yes', ?3, ?3 * 60, 0, 60, '[]', ?4 + 86400, ?4)",
-        params![candidate_id, event, contracts, opened],
+         VALUES (?1, ?5, ?2, ?2 || '-M', 'yes', ?3, ?3 * 60, 0, 60, '[]', ?4 + 86400, ?4)",
+        params![candidate_id, event, contracts, opened, policy],
     )
     .unwrap();
     conn.last_insert_rowid()
@@ -164,7 +177,8 @@ fn series_net_after_costs() {
     let f = started();
     let c = &f.conn;
     candidate(c, 1, "EV1", "decided", START + 100);
-    let t = trade(c, 1, "EV1", 25, START + 200);
+    // The status feed reads P3 until Task 11 replaces it.
+    let t = trade_for(c, "P3", 1, "EV1", 25, START + 200);
     settle(c, t, 500, START + 3600);
     llm_spend(c, 1.25, START + 50);
     llm_spend(c, 0.75, START + 60);
@@ -228,8 +242,16 @@ fn phase_transitions() {
     settle(c, t, -100, START + 31 * DAY);
     assert_eq!(run::phase(c, START + 31 * DAY).unwrap(), Phase::Finished);
     // The verdict is final only once finished.
-    assert!(run::load_verdict(c, START + 29 * DAY).unwrap().provisional);
-    assert!(!run::load_verdict(c, START + 32 * DAY).unwrap().provisional);
+    assert!(
+        run::load_verdict(c, Policy::P0, START + 29 * DAY)
+            .unwrap()
+            .provisional
+    );
+    assert!(
+        !run::load_verdict(c, Policy::P0, START + 32 * DAY)
+            .unwrap()
+            .provisional
+    );
 }
 
 #[test]
@@ -738,6 +760,38 @@ fn finished_waits_for_investigations() {
 }
 
 #[test]
+fn verdict_is_per_policy() {
+    let f = started();
+    let c = &f.conn;
+    candidate(c, 1, "EV", "decided", START + 100);
+    // 30 settled trades per policy on distinct events: P0 loses, P1 wins.
+    for i in 0..30 {
+        let t0 = trade_for(c, "P0", 1, &format!("A{i}"), 10, START + 200);
+        settle(c, t0, -100, START + 300 + i);
+        let t1 = trade_for(c, "P1", 1, &format!("B{i}"), 10, START + 200);
+        settle(c, t1, 100, START + 300 + i);
+    }
+    let now = START + 40 * DAY;
+    let p0 = run::load_verdict(c, Policy::P0, now).unwrap();
+    let p1 = run::load_verdict(c, Policy::P1, now).unwrap();
+    assert_eq!((p0.n, p0.label.as_str()), (30, "SHUT OFF"));
+    assert_eq!((p1.n, p1.label.as_str()), (30, "KEEP"));
+    assert!(p0.pnl_c < 0 && p1.pnl_c > 0);
+    let p2 = run::load_verdict(c, Policy::P2, now).unwrap();
+    assert_eq!((p2.n, p2.label.as_str()), (0, "NOT ENOUGH TRADES"));
+    let all = run::load_verdicts(c, now).unwrap();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[&Policy::P1], p1);
+    assert_eq!(run::settled_trades(c, None, i64::MAX).unwrap().len(), 60);
+    assert_eq!(
+        run::settled_trades(c, Some(Policy::P0), i64::MAX)
+            .unwrap()
+            .len(),
+        30
+    );
+}
+
+#[test]
 fn voids_excluded_from_verdict_and_win_rate() {
     // 30 decided trades (positive) plus 5 voids: n = 30, voids = 5, label from the 30.
     let mut v: Vec<SettledTrade> = (0..30)
@@ -775,8 +829,8 @@ fn voids_excluded_from_verdict_and_win_rate() {
     let c = &f.conn;
     candidate(c, 1, "EV1", "decided", START + 100);
     candidate(c, 2, "EV2", "decided", START + 100);
-    let t1 = trade(c, 1, "EV1", 25, START + 200);
-    let t2 = trade(c, 2, "EV2", 25, START + 200);
+    let t1 = trade_for(c, "P3", 1, "EV1", 25, START + 200);
+    let t2 = trade_for(c, "P3", 2, "EV2", 25, START + 200);
     settle(c, t1, 400, START + 3600);
     settle_as(c, t2, "void", 0, START + 3600);
     let s = status::build(c, &f.settings, START + 7200).unwrap();
