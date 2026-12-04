@@ -329,7 +329,8 @@ pub async fn run_one(
         now_fn(),
     )?;
 
-    let llm = Llm::new(deps.http, conn, log, deps.settings, deps.anthropic_base);
+    // Deadlines in the LLM layer read the same clock as the staleness rule.
+    let llm = Llm::new(deps.http, conn, log, deps.settings, deps.anthropic_base).with_clock(now_fn);
     let result = pipeline(deps, &llm, &cand, now_fn).await;
     let now = now_fn();
     match result {

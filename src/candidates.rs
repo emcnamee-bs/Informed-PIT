@@ -336,14 +336,18 @@ pub fn next_queued(conn: &Connection, now: i64) -> rusqlite::Result<Option<i64>>
 /// decision yet a `policy_decisions` row `no_buy` / `queue_timeout` (so every candidate keeps one row per
 /// policy). Returns how many were expired.
 pub fn expire_old(conn: &Connection, log: &EventLog, now: i64) -> anyhow::Result<usize> {
-    let expired: Vec<(i64, i64)> = crate::db::with_tx(conn, |tx| {
+    // The stale mark, its event and the per-policy rows commit together: a crash cannot leave a stale candidate
+    // without one row per policy.
+    type Expired = (i64, i64, Vec<Value>);
+    let expired: Vec<Expired> = crate::db::with_tx(conn, |tx| {
         let rows: Vec<(i64, i64)> = tx
             .prepare(
                 "SELECT id, created_ts FROM candidates WHERE status = 'queued' AND created_ts < ?1 ORDER BY id",
             )?
             .query_map([now - QUEUE_TIMEOUT_S], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        for (id, created) in &rows {
+        let mut out = Vec::new();
+        for (id, created) in rows {
             tx.execute(
                 "UPDATE candidates SET status = 'stale', reason = 'queue_timeout', updated_ts = ?2
                  WHERE id = ?1 AND status = 'queued'",
@@ -353,24 +357,24 @@ pub fn expire_old(conn: &Connection, log: &EventLog, now: i64) -> anyhow::Result
                 "INSERT INTO events (ts, kind, candidate_id, payload) VALUES (?1, 'candidate_state', ?2, ?3)",
                 params![now, id, expired_payload(now - created).to_string()],
             )?;
+            let decisions = queue_timeout_rows(tx, id, now)?;
+            out.push((id, created, decisions));
         }
-        Ok(rows)
+        Ok(out)
     })?;
-    for (id, created) in &expired {
+    for (id, created, decisions) in &expired {
         log.log("candidate_state", Some(*id), expired_payload(now - created));
-        record_queue_timeouts(conn, log, *id, now)?;
+        for payload in decisions {
+            log.log("policy_decision", Some(*id), payload.clone());
+        }
     }
     Ok(expired.len())
 }
 
-/// A `no_buy` / `queue_timeout` decision row for each policy of candidate `id` that has none.
-fn record_queue_timeouts(
-    conn: &Connection,
-    log: &EventLog,
-    id: i64,
-    now: i64,
-) -> anyhow::Result<()> {
-    let direction: String = conn.query_row(
+/// Inside `tx`: a `no_buy` / `queue_timeout` decision row (and its event) for each policy of candidate `id` that
+/// has none. Returns the event payloads for the JSONL log.
+fn queue_timeout_rows(tx: &Transaction<'_>, id: i64, now: i64) -> anyhow::Result<Vec<Value>> {
+    let direction: String = tx.query_row(
         "SELECT direction FROM candidates WHERE id = ?1",
         [id],
         |r| r.get(0),
@@ -380,17 +384,18 @@ fn record_queue_timeouts(
     } else {
         Side::Yes
     };
-    let done: std::collections::HashSet<String> = conn
+    let done: std::collections::HashSet<String> = tx
         .prepare("SELECT policy FROM policy_decisions WHERE candidate_id = ?1")?
         .query_map([id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    let mut payloads = Vec::new();
     for policy in crate::policy::Policy::ALL {
         if !done.contains(policy.as_str()) {
             let row = crate::decisions::Row::new(policy).no_buy("queue_timeout", json!({}));
-            crate::decisions::record(conn, log, id, direction, row, now)?;
+            payloads.push(crate::decisions::insert(tx, id, direction, row, now)?);
         }
     }
-    Ok(())
+    Ok(payloads)
 }
 
 /// The `candidate_state` payload of a queue timeout (same shape as the investigator's transitions).

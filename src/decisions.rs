@@ -79,6 +79,20 @@ pub(crate) fn record(
     row: Row,
     now: i64,
 ) -> Result<()> {
+    let payload = crate::db::with_tx(conn, |tx| insert(tx, candidate_id, direction, row, now))?;
+    log.log("policy_decision", Some(candidate_id), payload);
+    Ok(())
+}
+
+/// The inserts of [`record`] (the `policy_decisions` row and its `policy_decision` event) inside the caller's
+/// transaction `tx`; returns the event payload, for the caller to write to the JSONL log after commit.
+pub(crate) fn insert(
+    tx: &Connection,
+    candidate_id: i64,
+    direction: Side,
+    row: Row,
+    now: i64,
+) -> Result<Value> {
     let (prefilter_ok, prefilter_reason) = match row.prefilter {
         Some(Ok(())) => (Some(true), None),
         Some(Err(why)) => (Some(false), Some(why)),
@@ -91,7 +105,7 @@ pub(crate) fn record(
         "side_mid_c": row.side_mid_c, "limit_c": row.limit_c, "size": row.size,
         "review_id": row.review_id, "trade_id": row.trade_id, "detail": row.detail,
     });
-    crate::db::with_tx(conn, |tx| {
+    {
         tx.execute(
             "INSERT INTO policy_decisions (candidate_id, policy, ts, prefilter_ok, prefilter_reason, decision,
                  reason, side, ticker, side_mid_c, limit_c, size, review_id, trade_id, detail_json)
@@ -118,8 +132,6 @@ pub(crate) fn record(
             "INSERT INTO events (ts, kind, candidate_id, payload) VALUES (?1, 'policy_decision', ?2, ?3)",
             params![now, candidate_id, payload.to_string()],
         )?;
-        Ok(())
-    })?;
-    log.log("policy_decision", Some(candidate_id), payload);
-    Ok(())
+    }
+    Ok(payload)
 }

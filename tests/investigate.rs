@@ -12,13 +12,13 @@ use informed_pit::config::Settings;
 use informed_pit::db;
 use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
-use informed_pit::investigate::{recover_on_boot, run_one, Deps, FinalStatus};
+use informed_pit::investigate::{recover_on_boot, run_one, Deps, FinalStatus, MAX_ELAPSED_S};
 use informed_pit::news::NewsEndpoints;
 use informed_pit::review::SYSTEM_PROMPT_V1;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// Move started 2026-11-18 14:00 UTC.
@@ -1019,14 +1019,14 @@ async fn review_past_the_deadline_is_stale_not_retried() {
     mount_markets(&fx, Some((60.0, 64.0))).await;
     mount_paper(&fx, 2).await;
     mount_rss(&fx).await;
-    // P3's answer is not JSON. Its bad-JSON retry would start after the candidate's deadline (created_ts + 20 min
-    // is long past on the wall clock the LLM client reads), so it is not sent.
+    // P3's answer is not JSON, and the injected clock passes the candidate's deadline (created_ts + 20 min) while
+    // it is served: the bad-JSON retry would start after the deadline, so it is not sent.
     let seen = mount_sonnet(
         &fx,
         Some(v1("no_buy", None)),
         Some(v2("buy", 0.80)),
         Some(json!("searching, no answer")),
-        None,
+        Some(CREATED + MAX_ELAPSED_S + 1),
     )
     .await;
     assert_eq!(run(&fx).await, FinalStatus::Decided);
@@ -1150,4 +1150,57 @@ async fn a_repeating_move_is_one_candidate_three_labels_four_decisions() {
     );
     assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM labels"), 3);
     assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM candidates"), 1);
+}
+
+#[tokio::test]
+async fn search_review_resume_within_the_deadline_is_performed() {
+    let fx = fx().await;
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_paper(&fx, 2).await;
+    mount_rss(&fx).await;
+    // P3's first request pauses (server tool loop); the injected clock (NOW, 5 min after creation) is well inside
+    // the deadline, so the resume is sent and answered.
+    let mut paused = reply(&json!({}));
+    paused["stop_reason"] = json!("pause_turn");
+    paused["content"] = json!([
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "fed"}}
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_string_contains("web_search_20260209"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(paused))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fx.srv)
+        .await;
+    mount_sonnet(
+        &fx,
+        Some(v1("no_buy", None)),
+        Some(v2("buy", 0.80)),
+        Some(v2("no_buy", 0.50)),
+        None,
+    )
+    .await;
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    let search_requests = fx
+        .srv
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| {
+            r.url.path() == "/v1/messages"
+                && String::from_utf8_lossy(&r.body).contains("web_search_20260209")
+        })
+        .count();
+    assert_eq!(search_requests, 2, "first request and its resume");
+    assert_eq!(
+        decisions(&fx.conn),
+        vec![
+            d("P0", "no_buy", "sonnet_no_buy"),
+            d("P1", "buy", "ok"),
+            d("P2", "buy", "ok"),
+            d("P3", "no_buy", "sonnet_no_buy"),
+        ]
+    );
 }

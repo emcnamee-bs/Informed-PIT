@@ -375,6 +375,9 @@ pub struct Llm<'a> {
     base_url: String,
     /// Estimates of calls currently in flight (counted against the caps).
     held: Cell<f64>,
+    /// Clock (UTC unix seconds) for [`CallOpts::deadline_ts`]; `None` = the wall clock. The investigator passes
+    /// its injected clock so a deadline means the same moment as its staleness rule.
+    clock: Option<&'a dyn Fn() -> i64>,
 }
 
 /// The reply of a 200 response, reduced to what the caller needs.
@@ -413,7 +416,18 @@ impl<'a> Llm<'a> {
             settings,
             base_url: base_url.trim_end_matches('/').to_string(),
             held: Cell::new(0.0),
+            clock: None,
         }
+    }
+
+    /// Use `clock` (UTC unix seconds) for deadline checks instead of the wall clock.
+    pub fn with_clock(mut self, clock: &'a dyn Fn() -> i64) -> Llm<'a> {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.map_or_else(|| Utc::now().timestamp(), |c| c())
     }
 
     /// One JSON-schema call. A reply that is not valid JSON is retried once (a fresh call, governed and
@@ -556,7 +570,7 @@ impl<'a> Llm<'a> {
             .await;
         match first {
             Err(LlmError::BadJson(why)) => {
-                deadline_check(opts, candidate_id, role, "retry", self.log)?;
+                deadline_check(opts, self.now(), candidate_id, role, "retry", self.log)?;
                 self.log.log(
                     "llm_retry",
                     candidate_id,
@@ -600,7 +614,7 @@ impl<'a> Llm<'a> {
         let mut latency_ms = 0;
         for resume_index in 0..=MAX_RESUMES {
             if resume_index > 0 {
-                deadline_check(opts, candidate_id, role, "resume", self.log)?;
+                deadline_check(opts, self.now(), candidate_id, role, "resume", self.log)?;
             }
             let mut body = base.clone();
             let mut prior_chars = 0;
@@ -912,10 +926,11 @@ struct ApiResponse {
     model: Option<String>,
 }
 
-/// `Err(Deadline)` (with an `llm_deadline` log line) when `opts.deadline_ts` has passed; `step` is what would
-/// have started (`resume` or `retry`).
+/// `Err(Deadline)` (with an `llm_deadline` log line) when `opts.deadline_ts` has passed at `now` (the client's
+/// clock, see [`Llm::with_clock`]); `step` is what would have started (`resume` or `retry`).
 fn deadline_check(
     opts: &CallOpts,
+    now: i64,
     candidate_id: Option<i64>,
     role: &str,
     step: &str,
@@ -924,7 +939,6 @@ fn deadline_check(
     let Some(deadline) = opts.deadline_ts else {
         return Ok(());
     };
-    let now = Utc::now().timestamp();
     if now >= deadline {
         log.log(
             "llm_deadline",
