@@ -462,7 +462,7 @@ sources).
 pub const SYSTEM_PROMPT_V2_SEARCH: &str = concat!(
     v2_intro!(),
     "\
-You have a web search tool and a web fetch tool (at most 4 searches and 4 fetches). Do this first:
+You have a web search tool and a web fetch tool (at most 4 searches and 3 fetches). Do this first:
 1. Search for news about this market's subject published in the last 24 hours before now. Write queries in \
 plain words, not the market title verbatim: try the entity (person, company, agency), the event, and what would \
 have to have happened for the price to move this way.
@@ -556,9 +556,10 @@ pub fn outcome_v2(r: &SonnetReviewV2, move_dir: Side, members: &[String]) -> Rev
 }
 
 /// Searches and fetches the search review may use, and the size of one fetched page.
+/// Live smoke 2026-12-04: 4 searches, ~90k input tokens, $0.24 at (4, 20k); trimmed to (3, 12k).
 const SEARCH_MAX_USES: u32 = 4;
-const FETCH_MAX_USES: u32 = 4;
-const FETCH_MAX_CONTENT_TOKENS: u32 = 20_000;
+const FETCH_MAX_USES: u32 = 3;
+const FETCH_MAX_CONTENT_TOKENS: u32 = 12_000;
 const EFFORT_V2: &str = "high";
 const ROLE_BARS_V2: &str = "sonnet_review_bars_v2";
 const ROLE_SEARCH: &str = "sonnet_review_search";
@@ -695,8 +696,8 @@ fn parse_v2(value: &Value) -> Result<SonnetReviewV2, String> {
 /// used, the raw reply); returns the row id and the answer.
 ///
 /// `BarsV2` is a schema-constrained call at effort `high` through [`Llm::json_call_with_opts`] (`json_call`
-/// stays at `medium` for the run-1 roles). `Search` is a server-tool call with web search and web fetch (4 uses
-/// each) at effort `high`; tools rule out a schema, so the prompt asks for the JSON object as the last text.
+/// stays at `medium` for the run-1 roles). `Search` is a server-tool call with web search (4 uses) and web fetch (3 uses)
+/// at effort `high`; tools rule out a schema, so the prompt asks for the JSON object as the last text.
 /// `BarsV1` is the run-1 review ([`review_v1`]) and is refused with [`LlmError::BadJson`] before any call.
 pub async fn review_v2(
     llm: &Llm<'_>,

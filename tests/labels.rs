@@ -341,7 +341,7 @@ async fn run_due_calls_haiku_with_one_search_and_stores_fields() {
     assert_eq!(body["max_tokens"], 800);
     assert_eq!(
         body["tools"][0],
-        json!({"type": "web_search_20260209", "name": "web_search", "max_uses": 1})
+        json!({"type": "web_search_20260209", "name": "web_search", "max_uses": 2})
     );
     assert_eq!(
         body["tools"][1],
@@ -404,7 +404,7 @@ async fn run_due_calls_haiku_with_one_search_and_stores_fields() {
 }
 
 #[tokio::test]
-async fn second_pass_sees_previous_answer_and_two_searches_on_third() {
+async fn second_pass_sees_previous_answer_and_three_searches_on_third() {
     let f = fx().await;
     f.conn
         .execute(
@@ -428,7 +428,7 @@ async fn second_pass_sees_previous_answer_and_two_searches_on_third() {
     let out = run(&f, MOVE_START + 48 * 3600 + 1, false).await;
     assert_eq!(out.done, 1);
     let body = &anthropic_requests(&f).await[0];
-    assert_eq!(body["tools"][0]["max_uses"], 2);
+    assert_eq!(body["tools"][0]["max_uses"], 3);
     // Pass 3's previous pass is pass 2 (no explanation), not pass 1.
     let user = body["messages"][0]["content"].to_string();
     assert!(user.contains("<previous>"), "{user}");

@@ -86,8 +86,8 @@ cap, new P3 search reviews stop (`cap_skipped:search_pressure`). P0/P2 bars-only
 
 ### Labelling passes
 
-Every candidate gets three Haiku passes with web search at 2 h, 12 h and 48 h after the move started (1, 1 and 2
-searches). Each pass records whether a public explanation exists by then (source URL, title, publish time, timing
+Every candidate gets three Haiku passes with web search at 2 h, 12 h and 48 h after the move started (search allowance 2, 2 and 3;
+only searches that succeed are billed). Each pass records whether a public explanation exists by then (source URL, title, publish time, timing
 before / during / after / unknown, confidence). Labelling continues through `settlement_only`. A pass blocked by the
 daily cap is `cap_deferred` and retried after the UTC day turns; a pass more than 7 days overdue, or any pass once
 the run cap is hit, is `expired` (with a reason). Nothing is dropped silently: every status change is a `label_pass`
