@@ -84,7 +84,7 @@ market moved sharply and nobody knew why when it happened. You are given the mar
 now, and you search the web for it.
 
 Do this:
-1. Search once (twice on the third pass) for news on the subject of the market published since 24 hours \
+1. Search once if the first search succeeds (a second search only if the first returned an error, or on the third pass) for news on the subject of the market published since 24 hours \
 before the move started. Open a hit only if it looks like it explains the move.
 2. Decide whether a public source explains the move: it reports something that would justify its size and \
 direction. Say explained false if you found nothing, or only things that do not explain it. A market that \

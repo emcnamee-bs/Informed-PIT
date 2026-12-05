@@ -288,8 +288,8 @@ async fn v2_search_call_sends_two_tools_no_format() {
     assert_eq!(tools[0]["name"], "web_search");
     assert_eq!(tools[0]["max_uses"], 4);
     assert_eq!(tools[1]["name"], "web_fetch");
-    assert_eq!(tools[1]["max_uses"], 4);
-    assert_eq!(tools[1]["max_content_tokens"], 20_000);
+    assert_eq!(tools[1]["max_uses"], 3);
+    assert_eq!(tools[1]["max_content_tokens"], 12_000);
     assert_eq!(body["max_tokens"], 16_000);
     assert_eq!(body["system"], SYSTEM_PROMPT_V2_SEARCH);
 }
