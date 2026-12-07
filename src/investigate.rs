@@ -687,7 +687,22 @@ async fn open_trade(
     };
     match paper::open_outcome(&deps.kalshi(), deps.conn, deps.log, &request).await? {
         OpenOutcome::Opened(trade_id) => Ok(row.bought(trade_id, detail)),
-        OpenOutcome::Refused(why) => Ok(row.no_buy(format!("paper_{why}"), detail)),
+        OpenOutcome::Refused {
+            why,
+            detail: refusal,
+        } => {
+            // The refusal's own detail (for a book refusal: best ask, depth under the limit, top levels, raw
+            // book path) is merged into what the row stores; a non-object detail goes under `refusal`.
+            let mut merged = detail;
+            match (merged.as_object_mut(), refusal) {
+                (Some(m), Value::Object(r)) => m.extend(r),
+                (Some(m), other) => {
+                    m.insert("refusal".into(), other);
+                }
+                (None, _) => {}
+            }
+            Ok(row.no_buy(format!("paper_{why}"), merged))
+        }
     }
 }
 

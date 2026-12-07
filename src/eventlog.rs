@@ -25,7 +25,9 @@ const REFERENCED_RAW_SQL: &str = "
 SELECT raw_path FROM articles WHERE raw_path IS NOT NULL
 UNION SELECT raw_path FROM searches WHERE raw_path IS NOT NULL
 UNION SELECT raw_path FROM wayback_checks WHERE raw_path IS NOT NULL
-UNION SELECT book_raw_path FROM paper_trades WHERE book_raw_path IS NOT NULL";
+UNION SELECT book_raw_path FROM paper_trades WHERE book_raw_path IS NOT NULL
+UNION SELECT json_extract(detail_json, '$.book_raw_path') FROM policy_decisions
+ WHERE json_extract(detail_json, '$.book_raw_path') IS NOT NULL";
 
 /// What [`EventLog::prune_files`] deleted.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
