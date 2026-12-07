@@ -323,6 +323,51 @@ async fn refuses_when_no_liquidity_at_92c() {
     assert!(log_text(&fx).contains("no_liquidity"));
 }
 
+#[tokio::test]
+async fn no_liquidity_refusal_records_the_book() {
+    let fx = fx().await;
+    mock_market(&fx.server, "M-1", "EV-A", NOW + 3600, "").await;
+    // The only YES ask is 70 c (a 30 c NO bid); the limit is 65 c.
+    mock_book(&fx.server, "M-1", &[(30, 10)]).await;
+    let client = Client::with_base(&fx.http, &fx.server.uri());
+    let req = OpenRequest {
+        policy: Policy::P2,
+        candidate_id: 1,
+        ticker: "M-1",
+        side: Side::Yes,
+        target: 25,
+        max_price_c: 65,
+        max_open_per_event: 2,
+        min_contracts: informed_pit::policy::MIN_CONTRACTS,
+        now: NOW,
+    };
+    let out = open_outcome(&client, &fx.conn, &fx.log, &req)
+        .await
+        .unwrap();
+    let OpenOutcome::Refused { why, detail } = out else {
+        panic!("expected a refusal, got {out:?}");
+    };
+    assert_eq!(why, "no_liquidity");
+    assert_eq!(detail["best_ask_c"], 70, "{detail}");
+    assert_eq!(detail["depth_at_or_under_limit"], 0, "{detail}");
+    assert_eq!(detail["max_price_c"], 65, "{detail}");
+    assert_eq!(
+        detail["top_levels"],
+        serde_json::json!([[70, 10]]),
+        "{detail}"
+    );
+    assert!(detail["best_bid_c"].is_null(), "{detail}");
+    let raw = detail["book_raw_path"].as_str().expect("book path");
+    assert!(raw.contains("book-M-1"), "{raw}");
+    assert!(fx.dir.path().join(raw).exists(), "book snapshot file");
+    assert_eq!(trade_count(&fx.conn), 0);
+    let log = log_text(&fx);
+    assert!(
+        log.contains("paper_refused") && log.contains("\"best_ask_c\":70"),
+        "{log}"
+    );
+}
+
 /// Open one trade per `(ticker, event, side)` at NOW, closing at NOW + 3600.
 async fn open_all(fx: &Fx, trades: &[(&str, &str, Side)]) {
     for (i, (ticker, event, side)) in trades.iter().enumerate() {
@@ -573,7 +618,13 @@ async fn limit_fill_under_min_contracts_is_refused() {
     let out = open_outcome(&client, &fx.conn, &fx.log, &req)
         .await
         .unwrap();
-    assert_eq!(out, OpenOutcome::Refused("size_too_small"));
+    let OpenOutcome::Refused { why, detail } = out else {
+        panic!("expected a refusal, got {out:?}");
+    };
+    assert_eq!(why, "size_too_small");
+    assert_eq!(detail["filled"], 3, "{detail}");
+    assert_eq!(detail["best_ask_c"], 63, "{detail}");
+    assert_eq!(detail["depth_at_or_under_limit"], 3, "{detail}");
     assert_eq!(trade_count(&fx.conn), 0);
     let log = log_text(&fx);
     assert!(

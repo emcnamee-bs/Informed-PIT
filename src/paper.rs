@@ -76,14 +76,26 @@ pub fn walk_book(book: &OrderBook, side: Side, target: i64, max_price_c: u32) ->
 }
 
 fn refuse(log: &EventLog, req: &OpenRequest, reason: &str, detail: Value) {
+    // Book refusals also surface the best ask and the depth under the limit at the top level of the line.
+    let best_ask_c = detail.get("best_ask_c").cloned().unwrap_or(Value::Null);
+    let depth = detail
+        .get("depth_at_or_under_limit")
+        .cloned()
+        .unwrap_or(Value::Null);
     log.log(
         "paper_refused",
         Some(req.candidate_id),
         json!({
             "reason": reason, "policy": req.policy.as_str(), "ticker": req.ticker,
-            "side": side_str(req.side), "detail": detail,
+            "side": side_str(req.side), "best_ask_c": best_ask_c, "depth": depth, "detail": detail,
         }),
     );
+}
+
+/// Log the refusal and return it with its detail.
+fn refused(log: &EventLog, req: &OpenRequest, why: &'static str, detail: Value) -> OpenOutcome {
+    refuse(log, req, why, detail.clone());
+    OpenOutcome::Refused { why, detail }
 }
 
 fn book_json(book: &OrderBook) -> Value {
@@ -133,15 +145,61 @@ pub async fn open_with(
 ) -> Result<Option<i64>> {
     Ok(match open_outcome(client, conn, log, req).await? {
         OpenOutcome::Opened(id) => Some(id),
-        OpenOutcome::Refused(_) => None,
+        OpenOutcome::Refused { .. } => None,
     })
 }
 
 /// What [`open_outcome`] did: opened a trade, or refused with one of the reasons listed on [`open_with`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// A refusal carries its `detail`: for `no_liquidity` and `size_too_small` it describes the book (best ask,
+/// depth under the limit, the cheapest levels, the raw book path), so the analysis can tell how far the
+/// market sat from the limit.
+#[derive(Debug, Clone, PartialEq)]
 pub enum OpenOutcome {
     Opened(i64),
-    Refused(&'static str),
+    Refused { why: &'static str, detail: Value },
+}
+
+/// What the book looked like when a fill was refused. The raw book is stored exactly as for a fill.
+fn book_refusal_detail(
+    log: &EventLog,
+    req: &OpenRequest<'_>,
+    book: &OrderBook,
+    fill: &Fill,
+) -> Value {
+    let (asks_from, own_bids) = match req.side {
+        Side::Yes => (&book.no, &book.yes),
+        Side::No => (&book.yes, &book.no),
+    };
+    let valid = |&&(bid, qty): &&(u32, i64)| (1..100).contains(&bid) && qty > 0;
+    // Asks on the side bought, cheapest first: price = 100 - opposite bid.
+    let mut asks: Vec<(u32, i64)> = asks_from
+        .iter()
+        .filter(valid)
+        .map(|&(bid, qty)| (100 - bid, qty))
+        .collect();
+    asks.sort_by_key(|&(price, _)| price);
+    let depth: i64 = asks
+        .iter()
+        .filter(|&&(price, _)| price <= req.max_price_c)
+        .map(|&(_, qty)| qty)
+        .sum();
+    let best_bid = own_bids.iter().filter(valid).map(|&(bid, _)| bid).max();
+    let top: Vec<Value> = asks.iter().take(5).map(|&(p, q)| json!([p, q])).collect();
+    let book_path = log.store_raw(
+        &format!("book-{}", req.ticker),
+        book_json(book).to_string().as_bytes(),
+    );
+    json!({
+        "book_raw_path": book_path,
+        "max_price_c": req.max_price_c,
+        "min_contracts": req.min_contracts,
+        "best_ask_c": asks.first().map(|&(p, _)| p),
+        "best_bid_c": best_bid,
+        "depth_at_or_under_limit": depth,
+        "top_levels": top,
+        "filled": fill.contracts,
+    })
 }
 
 /// [`open_with`], also returning the refusal reason (the investigator records it on the candidate).
@@ -155,8 +213,8 @@ pub async fn open_outcome(
     let market = match client.get_market(ticker).await {
         Ok(m) => m,
         Err(e) => {
-            refuse(log, req, "market_unavailable", json!(format!("{e:#}")));
-            return Ok(OpenOutcome::Refused("market_unavailable"));
+            let detail = json!(format!("{e:#}"));
+            return Ok(refused(log, req, "market_unavailable", detail));
         }
     };
     let open_in_event: i64 = conn.query_row(
@@ -165,49 +223,28 @@ pub async fn open_outcome(
         |r| r.get(0),
     )?;
     if open_in_event >= req.max_open_per_event {
-        refuse(
-            log,
-            req,
-            "event_exposure",
-            json!({"event_ticker": market.event_ticker, "open": open_in_event, "max": req.max_open_per_event}),
-        );
-        return Ok(OpenOutcome::Refused("event_exposure"));
+        let detail = json!({"event_ticker": market.event_ticker, "open": open_in_event, "max": req.max_open_per_event});
+        return Ok(refused(log, req, "event_exposure", detail));
     }
     if market.close_ts - now < MIN_SECS_TO_CLOSE {
-        refuse(
-            log,
-            req,
-            "closes_too_soon",
-            json!({"close_ts": market.close_ts, "now": now}),
-        );
-        return Ok(OpenOutcome::Refused("closes_too_soon"));
+        let detail = json!({"close_ts": market.close_ts, "now": now});
+        return Ok(refused(log, req, "closes_too_soon", detail));
     }
     let book = match client.get_orderbook(ticker).await {
         Ok(b) => b,
         Err(e) => {
-            refuse(log, req, "book_unavailable", json!(format!("{e:#}")));
-            return Ok(OpenOutcome::Refused("book_unavailable"));
+            let detail = json!(format!("{e:#}"));
+            return Ok(refused(log, req, "book_unavailable", detail));
         }
     };
     let fill = walk_book(&book, side, req.target, req.max_price_c);
     if fill.contracts == 0 {
-        refuse(
-            log,
-            req,
-            "no_liquidity",
-            json!({"max_price_c": req.max_price_c}),
-        );
-        return Ok(OpenOutcome::Refused("no_liquidity"));
+        let detail = book_refusal_detail(log, req, &book, &fill);
+        return Ok(refused(log, req, "no_liquidity", detail));
     }
     if fill.contracts < req.min_contracts {
-        refuse(
-            log,
-            req,
-            "size_too_small",
-            json!({"filled": fill.contracts, "min_contracts": req.min_contracts,
-                   "max_price_c": req.max_price_c}),
-        );
-        return Ok(OpenOutcome::Refused("size_too_small"));
+        let detail = book_refusal_detail(log, req, &book, &fill);
+        return Ok(refused(log, req, "size_too_small", detail));
     }
     let fee_c = taker_fee_cents(fill.contracts, fill.avg_price_c.round() as u32);
     let book_path = log.store_raw(

@@ -473,6 +473,54 @@ async fn four_policies_decide_and_only_two_buy() {
 }
 
 #[tokio::test]
+async fn a_refused_fill_stores_the_book_detail_on_its_policy_row() {
+    let fx = fx().await;
+    mount_markets(&fx, Some((60.0, 64.0))).await;
+    Mock::given(method("GET"))
+        .and(path("/markets/M-1"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"market": market("M-1", 60.0, 64.0)})),
+        )
+        .mount(&fx.srv)
+        .await;
+    // The only YES ask is 70 c (a 30 c NO bid), above the 65 c limit.
+    Mock::given(method("GET"))
+        .and(path("/markets/M-1/orderbook"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"orderbook_fp": {"yes_dollars": [], "no_dollars": [["0.3000", "20.00"]]}}),
+        ))
+        .mount(&fx.srv)
+        .await;
+    mount_rss(&fx).await;
+    mount_sonnet(
+        &fx,
+        Some(v1("no_buy", None)),
+        Some(v2("buy", 0.80)),
+        Some(v2("buy", 0.60)),
+        None,
+    )
+    .await;
+
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    let detail: String = fx
+        .conn
+        .query_row(
+            "SELECT detail_json FROM policy_decisions WHERE policy = 'P1' AND reason = 'paper_no_liquidity'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let detail: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["best_ask_c"], 70, "{detail}");
+    assert_eq!(detail["depth_at_or_under_limit"], 0, "{detail}");
+    assert_eq!(detail["top_levels"], json!([[70, 20]]), "{detail}");
+    assert!(
+        detail["fill"] == "limit" && detail["max_open_per_event"] == 2,
+        "the row keeps what it stored before: {detail}"
+    );
+}
+
+#[tokio::test]
 async fn prefilter_failure_skips_p2_p3_reviews() {
     let fx = fx().await;
     // YES mid 90: outside the 45..85 side-price band.

@@ -663,6 +663,8 @@ fn user_prompt_escapes_market_text_and_notes_trackers() {
     assert!(s.contains("went down"));
     assert!(s.contains("need no insider"));
     assert!(s.contains("<previous>"));
+    assert!(s.contains("The time now is "), "{s}");
+    assert!(s.contains("Hours since the move: 2\n"), "{s}");
 }
 
 #[test]
@@ -716,6 +718,19 @@ fn prompt_asks_for_rfc3339_and_unknown() {
     assert!(SYSTEM_PROMPT.contains("write unknown rather than guess"));
 }
 
+#[test]
+fn prompt_searches_up_to_now_not_just_before_the_move() {
+    assert!(SYSTEM_PROMPT.contains(
+        "published at any time from 24 hours before the move started up to the time now"
+    ));
+    assert!(SYSTEM_PROMPT.contains("News published after the move is the most important case"));
+    assert!(SYSTEM_PROMPT.contains("Search for the most recent coverage first"));
+    assert!(!SYSTEM_PROMPT.contains("since 24 hours"));
+    assert!(SYSTEM_PROMPT.contains("even when explained is false"));
+    assert!(SYSTEM_PROMPT.contains("explained stays false if it does not justify the move"));
+    assert!(SYSTEM_PROMPT.contains("An explanation without a source URL does not count"));
+}
+
 /// Mount the market read a pass makes (title, subtitle, rules).
 async fn mount_market(f: &Fx) {
     Mock::given(method("GET"))
@@ -757,6 +772,46 @@ fn stored(f: &Fx, pass: i64) -> Stored {
             },
         )
         .unwrap()
+}
+
+#[tokio::test]
+async fn a_source_is_stored_even_when_the_reply_says_not_explained() {
+    let f = fx().await;
+    only_pass(&f, 1);
+    mount_market(&f).await;
+    mount_haiku(
+        &f,
+        &json!({"explained": false, "explanation": "Related coverage, but it does not justify the move.",
+                "source_url": "https://example.com/fed-preview", "source_title": "Fed preview",
+                "published_at": "2026-11-18 14:20", "timing": "after", "confidence": 0.3}),
+    )
+    .await;
+    let out = run(&f, MOVE_START + 2 * 3600 + 60, false).await;
+    assert_eq!(out.done, 1);
+    let r = stored(&f, 1);
+    assert_eq!(r.0, "ok");
+    assert_eq!(r.2, 0, "the model said not explained");
+    #[allow(clippy::type_complexity)]
+    let s: (
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = f
+        .conn
+        .query_row(
+            "SELECT source_url, source_title, published_ts, timing, timing_model FROM labels
+             WHERE candidate_id = ?1 AND pass = 1",
+            params![CAND],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(s.0.as_deref(), Some("https://example.com/fed-preview"));
+    assert_eq!(s.1.as_deref(), Some("Fed preview"));
+    assert_eq!(s.2, Some(MOVE_START + 20 * 60));
+    assert_eq!(s.3.as_deref(), Some("during"));
+    assert_eq!(s.4.as_deref(), Some("after"));
 }
 
 #[tokio::test]
