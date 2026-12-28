@@ -12,7 +12,7 @@ use informed_pit::http::Http;
 use informed_pit::investigate::Deps;
 use informed_pit::kalshi::Client;
 use informed_pit::news::NewsEndpoints;
-use informed_pit::policy::Policy;
+use informed_pit::policy::{FillKind, Policy};
 use informed_pit::run::{self, Phase, SettledTrade};
 use informed_pit::universe::UniverseRules;
 use informed_pit::{report, status};
@@ -123,6 +123,7 @@ fn st(trades: &[(&str, i64, i64)]) -> Vec<SettledTrade> {
             contracts: *contracts,
             pnl_c: *pnl_c,
             void: false,
+            fill_kind: FillKind::Maker,
         })
         .collect()
 }
@@ -1220,6 +1221,7 @@ fn voids_excluded_from_verdict_and_win_rate() {
             contracts: 10,
             pnl_c: if i < 20 { 100 } else { -50 },
             void: false,
+            fill_kind: FillKind::Maker,
         })
         .collect();
     let decided = run::verdict(&v);
@@ -1229,6 +1231,7 @@ fn voids_excluded_from_verdict_and_win_rate() {
             contracts: 25,
             pnl_c: 0,
             void: true,
+            fill_kind: FillKind::Maker,
         });
     }
     let with_voids = run::verdict(&v);

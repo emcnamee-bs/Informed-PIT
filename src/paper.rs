@@ -217,8 +217,10 @@ pub async fn open_outcome(
             return Ok(refused(log, req, "market_unavailable", detail));
         }
     };
+    // The taker shadow counts its own trades only; maker positions are counted by `maker::maker_exposure`.
     let open_in_event: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM paper_trades WHERE policy = ?1 AND event_ticker = ?2 AND status = 'open'",
+        "SELECT COUNT(*) FROM paper_trades
+         WHERE policy = ?1 AND event_ticker = ?2 AND fill_kind = 'taker' AND status = 'open'",
         params![req.policy.as_str(), market.event_ticker],
         |r| r.get(0),
     )?;
@@ -256,8 +258,8 @@ pub async fn open_outcome(
         .execute(
             "INSERT INTO paper_trades
                  (candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
-                  levels_json, book_raw_path, close_ts, opened_ts, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'open')",
+                  levels_json, book_raw_path, close_ts, opened_ts, status, fill_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'open', 'taker')",
             params![
                 req.candidate_id,
                 req.policy.as_str(),
@@ -327,11 +329,13 @@ struct OpenTrade {
     contracts: i64,
     cost_c: i64,
     fee_c: i64,
+    /// `maker` or `taker`; both kinds settle the same way.
+    fill_kind: String,
 }
 
 fn due_trades(conn: &Connection, now: i64) -> rusqlite::Result<Vec<OpenTrade>> {
     let mut stmt = conn.prepare(
-        "SELECT id, candidate_id, policy, ticker, side, contracts, cost_c, fee_c FROM paper_trades
+        "SELECT id, candidate_id, policy, ticker, side, contracts, cost_c, fee_c, fill_kind FROM paper_trades
          WHERE status = 'open' AND close_ts < ?1 ORDER BY ticker, id",
     )?;
     let rows = stmt.query_map([now], |r| {
@@ -344,6 +348,7 @@ fn due_trades(conn: &Connection, now: i64) -> rusqlite::Result<Vec<OpenTrade>> {
             contracts: r.get(5)?,
             cost_c: r.get(6)?,
             fee_c: r.get(7)?,
+            fill_kind: r.get(8)?,
         })
     })?;
     rows.collect()
@@ -450,8 +455,8 @@ fn settle_one(
                 "paper_settled",
                 Some(t.candidate_id),
                 json!({
-                    "trade_id": t.id, "policy": t.policy, "ticker": t.ticker, "side": t.side, "result": result,
-                    "payout_c": payout_c, "pnl_c": pnl_c,
+                    "trade_id": t.id, "policy": t.policy, "fill_kind": t.fill_kind, "ticker": t.ticker,
+                    "side": t.side, "result": result, "payout_c": payout_c, "pnl_c": pnl_c,
                 }),
             );
         }

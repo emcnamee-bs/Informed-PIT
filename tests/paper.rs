@@ -8,7 +8,7 @@ use informed_pit::paper::{
     open_outcome, open_with, settle_due_with, walk_book, OpenOutcome, OpenRequest,
 };
 use informed_pit::policy::Policy;
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -520,13 +520,50 @@ async fn failed_market_fetch_is_a_settlement_error() {
 }
 
 #[tokio::test]
-async fn third_open_trade_in_event_refused_per_policy() {
+async fn taker_exposure_ignores_maker_rows() {
+    // REVIEW FOCUS 6: the taker shadow counts its own trades only.
     let fx = fx().await;
     for t in ["M-1", "M-2", "M-3"] {
         mock_market(&fx.server, t, "EV-A", NOW + 3600, "").await;
         mock_book(&fx.server, t, &[(40, 30)]).await;
     }
     let cap = 2;
+    // Q0 already has two open maker trades and a pending maker order in EV-A.
+    for (cand, t) in [(1, "M-1"), (2, "M-2")] {
+        fx.conn
+            .execute(
+                "INSERT INTO paper_trades (candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c,
+                     avg_price_c, levels_json, close_ts, opened_ts, status, fill_kind)
+                 VALUES (?1, 'Q0', 'EV-A', ?2, 'yes', 10, 440, 0, 44.0, '[[44,10]]', ?3, ?4, 'open', 'maker')",
+                params![cand, t, NOW + 3600, NOW],
+            )
+            .unwrap();
+    }
+    fx.conn
+        .execute(
+            "INSERT INTO maker_orders (candidate_id, policy, event_ticker, ticker, series_ticker, side, limit_c, size,
+                 placed_ts, expires_ts, close_ts, last_checked_ts)
+             VALUES (3, 'Q0', 'EV-A', 'M-3', 'M', 'yes', 44, 10, ?1, ?2, ?3, ?1)",
+            params![NOW, NOW + 4 * 3600, NOW + 3600],
+        )
+        .unwrap();
+    let id = open_for(&fx, Policy::Q0, 3, "M-3", Side::Yes, cap)
+        .await
+        .unwrap()
+        .expect("maker rows do not count against the taker shadow");
+    let kind: String = fx
+        .conn
+        .query_row(
+            "SELECT fill_kind FROM paper_trades WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kind, "taker");
+    assert_eq!(trade_count(&fx.conn), 3);
+    assert!(!log_text(&fx).contains("event_exposure"));
+
+    // Two open taker trades do block the third, per policy.
     for (cand, t) in [(1, "M-1"), (2, "M-2")] {
         assert!(open_for(&fx, Policy::Q1, cand, t, Side::Yes, cap)
             .await
@@ -538,7 +575,7 @@ async fn third_open_trade_in_event_refused_per_policy() {
         .await
         .unwrap()
         .is_none());
-    assert_eq!(trade_count(&fx.conn), 2);
+    assert_eq!(trade_count(&fx.conn), 5);
     let log = log_text(&fx);
     assert!(log.contains("event_exposure"));
     assert!(log.contains("\"policy\":\"Q1\""));
