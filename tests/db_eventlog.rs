@@ -126,6 +126,56 @@ fn prune_files_keeps_referenced_raw_and_recent_files() {
 }
 
 #[test]
+fn prune_files_keeps_dossier_and_decision_raw_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let conn = db::open(&d.join("pit.db")).unwrap();
+    let log = EventLog::new(d);
+    // "Now" is 2026-03-01 12:00 UTC; every raw file below is from 2026-02-01 (28 days old).
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    let touch = |rel: &str| {
+        let p = d.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    };
+    touch("raw/2026-02-01/old-unreferenced.gz");
+    touch("raw/2026-02-01/old-dossier.gz");
+    touch("raw/2026-02-01/old-decision.gz");
+    conn.execute(
+        "INSERT INTO candidates (id, event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts)
+         VALUES (1, 'EV', 'yes', 0, 90, 'queued', 0, 0)",
+        [],
+    )
+    .unwrap();
+    // Referenced only by a dossiers row.
+    conn.execute(
+        "INSERT INTO dossiers (candidate_id, ts, already_explained, catalyst_before_close, public_expectation,
+                               market_type, raw_path)
+         VALUES (1, 0, 0, 0, 'silent', 'other', 'raw/2026-02-01/old-dossier.gz')",
+        [],
+    )
+    .unwrap();
+    // Referenced only by a decisions_llm row.
+    conn.execute(
+        "INSERT INTO decisions_llm (candidate_id, policy, ts, decision, raw_path)
+         VALUES (1, 'Q1', 0, 'no_buy', 'raw/2026-02-01/old-decision.gz')",
+        [],
+    )
+    .unwrap();
+
+    let p = log.prune_files(&conn, now).unwrap();
+    assert_eq!((p.raw_files, p.log_files), (1, 0));
+    assert!(!d.join("raw/2026-02-01/old-unreferenced.gz").exists());
+    assert!(d.join("raw/2026-02-01/old-dossier.gz").exists());
+    assert!(d.join("raw/2026-02-01/old-decision.gz").exists());
+}
+
+#[test]
 fn scores_ts_index_and_articles_via_exist() {
     let dir = tempfile::tempdir().unwrap();
     let conn = db::open(&dir.path().join("pit.db")).unwrap();

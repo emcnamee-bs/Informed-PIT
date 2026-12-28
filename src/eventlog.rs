@@ -1,8 +1,8 @@
 //! Append-only JSONL event log and gzip store for raw HTTP bodies, both under the data dir.
 //!
 //! [`EventLog::prune_files`] (run daily) deletes raw bodies after [`RAW_KEEP_DAYS`] unless a database row
-//! points at them (articles, searches, Wayback checks, paper-trade order books: the evidence behind a decision
-//! is kept for good), and log files after [`LOG_KEEP_DAYS`].
+//! points at them (articles, searches, Wayback checks, paper-trade order books, dossier and decision replies:
+//! the evidence behind a decision is kept for good), and log files after [`LOG_KEEP_DAYS`].
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -27,7 +27,9 @@ UNION SELECT raw_path FROM searches WHERE raw_path IS NOT NULL
 UNION SELECT raw_path FROM wayback_checks WHERE raw_path IS NOT NULL
 UNION SELECT book_raw_path FROM paper_trades WHERE book_raw_path IS NOT NULL
 UNION SELECT json_extract(detail_json, '$.book_raw_path') FROM policy_decisions
- WHERE json_extract(detail_json, '$.book_raw_path') IS NOT NULL";
+ WHERE json_extract(detail_json, '$.book_raw_path') IS NOT NULL
+UNION SELECT raw_path FROM dossiers WHERE raw_path IS NOT NULL
+UNION SELECT raw_path FROM decisions_llm WHERE raw_path IS NOT NULL";
 
 /// What [`EventLog::prune_files`] deleted.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

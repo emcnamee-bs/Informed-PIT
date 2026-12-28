@@ -436,6 +436,93 @@ async fn bad_json_retried_once() {
 }
 
 #[tokio::test]
+async fn schema_enforcement_failed_is_retried_once() {
+    // A 200 with stop_reason schema_enforcement_failed: its content is discarded (even though it would parse),
+    // the call is resent once, and the second reply is used.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reply(
+            "claude-haiku-5-5",
+            r#"{"answer":"junk from the failed attempt"}"#,
+            "schema_enforcement_failed",
+            10,
+            5,
+        )))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reply(
+            "claude-haiku-5-5",
+            r#"{"answer":"ok"}"#,
+            "end_turn",
+            10,
+            5,
+        )))
+        .mount(&server)
+        .await;
+    let f = fx();
+    let (v, _) = call(&llm(&f, &server), Model::Haiku, 300).await.unwrap();
+    assert_eq!(v, json!({"answer":"ok"}));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    let rows: Vec<(String, Option<String>)> = f
+        .conn
+        .prepare("SELECT status, error FROM llm_calls ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "schema_failed".to_string(),
+                Some("stop_reason schema_enforcement_failed".to_string())
+            ),
+            ("ok".to_string(), None),
+        ]
+    );
+    assert!(log_text(f.dir.path()).contains("\"llm_retry\""));
+}
+
+#[tokio::test]
+async fn schema_enforcement_failed_twice_is_bad_json() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        reply(
+            "claude-haiku-5-5",
+            "whatever",
+            "schema_enforcement_failed",
+            10,
+            5,
+        ),
+    )
+    .await;
+    let f = fx();
+    let err = call(&llm(&f, &server), Model::Haiku, 300)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::BadJson(_)), "{err:?}");
+    assert!(
+        err.to_string().contains("schema_enforcement_failed"),
+        "{err}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(rows(&f.conn), 2);
+    let statuses: Vec<String> = f
+        .conn
+        .prepare("SELECT status FROM llm_calls ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(statuses, ["schema_failed", "schema_failed"]);
+}
+
+#[tokio::test]
 async fn bad_json_twice_gives_up_after_one_retry() {
     let server = MockServer::start().await;
     mount(

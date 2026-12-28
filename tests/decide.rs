@@ -570,6 +570,44 @@ async fn unparsable_json_twice_is_bad_json_not_stored() {
     }
 }
 
+#[tokio::test]
+async fn run_on_q0_is_an_error_not_a_panic() {
+    // Q0 has no decision model: an error before any request, with nothing written.
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        reply("claude-sonnet-5-6", r#"{"decision":"no_buy"}"#),
+    )
+    .await;
+    let f = fx();
+    let inv = investigation();
+    let d = dossier("A quiet market.");
+    let input = input(&inv, &d);
+    let err = decide::run(
+        &llm(&f, &server),
+        &f.conn,
+        &f.log,
+        CAND,
+        Policy::Q0,
+        &input,
+        None,
+        NOW,
+    )
+    .await
+    .unwrap_err();
+    match &err {
+        LlmError::Api { status, message } => {
+            assert_eq!(*status, 0);
+            assert!(message.contains("Q0 has no decision model"), "{message}");
+        }
+        other => panic!("expected LlmError::Api, got {other:?}"),
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(decision_rows(&f.conn).is_empty());
+    assert!(call_rows(&f.conn).is_empty());
+    assert_eq!(events(&f.conn, "llm_decision"), 0);
+}
+
 #[test]
 fn user_prompt_has_no_bars_but_dossier_and_threshold() {
     let inv = investigation();

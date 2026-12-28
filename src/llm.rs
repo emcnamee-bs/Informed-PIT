@@ -390,6 +390,9 @@ enum Reply {
     Refusal(String),
     Truncated,
     BadJson(String),
+    /// `stop_reason: schema_enforcement_failed`: the server could not keep the reply inside the schema; its
+    /// content is discarded and the call is retried like a bad-JSON reply.
+    SchemaFailed,
     /// `pause_turn`: the server's tool loop hit its iteration limit; carries the assistant content to send back.
     Paused(Vec<Value>),
 }
@@ -434,8 +437,9 @@ impl<'a> Llm<'a> {
         self.clock.map_or_else(|| Utc::now().timestamp(), |c| c())
     }
 
-    /// One JSON-schema call. A reply that is not valid JSON is retried once (a fresh call, governed and
-    /// recorded like the first); refusals and truncation are not retried.
+    /// One JSON-schema call. A reply that is not valid JSON, or that stopped with `schema_enforcement_failed`,
+    /// is retried once (a fresh call, governed and recorded like the first); refusals and truncation are not
+    /// retried.
     #[allow(clippy::too_many_arguments)]
     pub async fn json_call(
         &self,
@@ -664,6 +668,11 @@ impl<'a> Llm<'a> {
                 Reply::Refusal(category) => return Err(LlmError::Refusal { category }),
                 Reply::Truncated => return Err(LlmError::Truncated),
                 Reply::BadJson(why) => return Err(LlmError::BadJson(why)),
+                Reply::SchemaFailed => {
+                    return Err(LlmError::BadJson(
+                        "stop_reason schema_enforcement_failed".into(),
+                    ))
+                }
                 Reply::Paused(content) => assistant.extend(content),
             }
         }
@@ -816,6 +825,10 @@ impl<'a> Llm<'a> {
             Reply::Refusal(cat) => ("refusal", Some(cat.clone())),
             Reply::Truncated => ("truncated", Some("stop_reason max_tokens".into())),
             Reply::BadJson(why) => ("bad_json", Some(why.clone())),
+            Reply::SchemaFailed => (
+                "schema_failed",
+                Some("stop_reason schema_enforcement_failed".into()),
+            ),
             Reply::Paused(_) => ("pause_turn", None),
         };
         rec.status = status;
@@ -1000,7 +1013,8 @@ pub fn parse_tool_answer(text: &str) -> Result<Value, String> {
 
 /// Turn a 200 response into the JSON asked for, or the reason it is not usable. `tools` = the call declared
 /// server tools: the answer is [`tool_answer_text`] parsed by [`parse_tool_answer`]; otherwise it is the last
-/// text block, parsed as is.
+/// text block, parsed as is. `schema_enforcement_failed` (a 200 whose content the server could not keep inside
+/// the schema) is [`Reply::SchemaFailed`] without looking at the content.
 fn interpret(r: &ApiResponse, tools: bool) -> Reply {
     match r.stop_reason.as_deref() {
         Some("refusal") => {
@@ -1014,6 +1028,7 @@ fn interpret(r: &ApiResponse, tools: bool) -> Reply {
         }
         Some("max_tokens") => return Reply::Truncated,
         Some("pause_turn") => return Reply::Paused(r.content.clone()),
+        Some("schema_enforcement_failed") => return Reply::SchemaFailed,
         _ => {}
     }
     if tools {

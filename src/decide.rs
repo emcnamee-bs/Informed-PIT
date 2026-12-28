@@ -218,7 +218,8 @@ pub struct Stored {
 /// this candidate and policy (a retry after a crash between the call and the policy row) is returned as is,
 /// without a second paid call.
 ///
-/// Panics when `policy` has no decision model (Q0 decides on the rules alone).
+/// A `policy` with no decision model (Q0 decides on the rules alone) is a caller error: `Err(LlmError::Api)`
+/// with status 0 and no request made, no row written.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     llm: &Llm<'_>,
@@ -230,9 +231,13 @@ pub async fn run(
     deadline_ts: Option<i64>,
     now: i64,
 ) -> Result<Stored, LlmError> {
-    let model = policy
-        .decision_model()
-        .unwrap_or_else(|| panic!("{} has no decision model", policy.as_str()));
+    let model = policy.decision_model().ok_or_else(|| LlmError::Api {
+        status: 0,
+        message: format!(
+            "{} has no decision model (it decides on the rules alone)",
+            policy.as_str()
+        ),
+    })?;
     if let Some(stored) = load(conn, candidate_id, policy)? {
         log.log(
             "llm_decision_reused",

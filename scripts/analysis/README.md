@@ -10,11 +10,11 @@ Findings: `docs/analysis/2026-12-28-run2-day23-handoff.md`, the closing note
 `docs/analysis/2026-12-28-run2-closing-note.md` and the run-3 brainstorm
 `docs/superpowers/specs/2026-12-28-informed-pit-3-brainstorm.md`.
 
-Both scripts open the run-2 database by an absolute path under the mini-mac home directory,
-`.../informed-pit2-data/pit.db` (the live data dir at the time they were written). That directory is gone: the run-2 data lives read-only in
+Both scripts open the run-2 database by an absolute path under the mini-mac home directory. The live data dir
+they were written against (`.../informed-pit2-data/`) is gone: the run-2 data lives read-only in
 `~/archive/informed-pit-run2-RETIRED-2026-12-28/data/pit.db` on mini-mac (next to `final-analysis-2026-12-28.txt`,
-`final-status.json` and `market-results-cache.json`), so edit the `sqlite3.connect(...)` line to that path
-before running them. `run2_features.py` fetches the results of unsettled candidate markets from Kalshi's public API
+`final-status.json` and `market-results-cache.json`), and the scripts' `sqlite3.connect(...)` lines already point
+at that archive path. `run2_features.py` fetches the results of unsettled candidate markets from Kalshi's public API
 (no key) and caches them in `/tmp/pit3_results.json`; `run2_maker_fills.py` reads that cache, so run it second.
 
 | Script | What it prints |
