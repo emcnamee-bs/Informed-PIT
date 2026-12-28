@@ -66,6 +66,13 @@ impl Row {
         self.end(true, "ok".into(), detail)
     }
 
+    /// End as a `buy` whose taker shadow fill was refused for `why` (reason `taker_refused:<why>`): the policy
+    /// did buy and its maker order rests, but `trade_id` stays NULL. `detail` (the book refusal's detail merged
+    /// with the fill detail) is added to the row's detail.
+    pub fn bought_maker_only(self, why: &str, detail: Value) -> Row {
+        self.end(true, format!("taker_refused:{why}"), detail)
+    }
+
     fn end(mut self, buy: bool, reason: String, detail: Value) -> Row {
         self.buy = buy;
         self.reason = reason;
