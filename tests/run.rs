@@ -233,26 +233,24 @@ fn labels_counts_by_label_and_pass_status() {
         )
         .unwrap();
     };
-    // 1: the search review explained it. 2: three answered passes, none explains. 3: passes outstanding.
+    // 1: the dossier explained it. 2: the one pass answered, nothing explains. 3: passes outstanding.
     // 4: a pass explains it (timing unknown -> explained_later). 99: before the run, not counted.
     for id in [1, 2, 3, 4] {
         candidate(c, id, &format!("EV{id}"), "decided", START + 100 * id);
     }
     candidate(c, 99, "EV99", "decided", START - DAY);
-    // Explained at review counts only with a URL-bearing explaining source.
+    // Explained at review counts only with a URL-bearing explaining source in the dossier.
     c.execute(
-        "INSERT INTO sonnet_reviews (candidate_id, ts, decision, kind, explained_by_public_info, sources_json)
-         VALUES (1, ?1, 'no_buy', 'search', 1, ?2)",
+        "INSERT INTO dossiers (candidate_id, ts, already_explained, catalyst_before_close, public_expectation, market_type, sources_json)
+         VALUES (1, ?1, 1, 0, 'silent', 'other', ?2)",
         params![
             START + 150,
-            serde_json::json!({"explaining": [{"url": "https://news.example/1", "title": "One"}], "other": []})
+            serde_json::json!({"explaining": [{"url": "https://news.example/1", "title": "One"}], "expectation": []})
                 .to_string()
         ],
     )
     .unwrap();
-    for n in 1..=3 {
-        pass(2, n, "ok", Some(0));
-    }
+    pass(2, 1, "ok", Some(0));
     pass(3, 1, "pending", None);
     pass(3, 2, "cap_deferred", None);
     pass(3, 3, "pending", None);

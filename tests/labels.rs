@@ -2,7 +2,7 @@
 //! derived label. Anthropic and Kalshi are mocked.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use informed_pit::config::Settings;
 use informed_pit::db;
@@ -11,8 +11,8 @@ use informed_pit::http::Http;
 use informed_pit::investigate::Deps;
 use informed_pit::labels::{
     computed_timing, derive, label_of, parse_published, run_due, schedule, user_prompt, Label,
-    LabelContext, LabelReply, PassRow, MAX_ATTEMPTS, OVERDUE_EXPIRE_S, PASS_OFFSETS_S, RETRY_S,
-    SYSTEM_PROMPT,
+    LabelContext, LabelReply, PassRow, MAX_ATTEMPTS, OVERDUE_EXPIRE_S, PASS_OFFSETS_S,
+    PASS_SEARCHES, RETRY_S, SYSTEM_PROMPT,
 };
 use informed_pit::news::NewsEndpoints;
 use rusqlite::{params, Connection};
@@ -25,6 +25,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const MOVE_START: i64 = 1_795_010_400;
 const CAND: i64 = 1;
 const DAY: i64 = 86_400;
+/// The one pass is due at move start + 48 h.
+const DUE: i64 = MOVE_START + 48 * 3600;
 
 fn day_start(ts: i64) -> i64 {
     ts - ts.rem_euclid(DAY)
@@ -40,7 +42,7 @@ struct Fx {
     ep: NewsEndpoints,
 }
 
-async fn fx_with(daily_cap: Option<&str>) -> Fx {
+async fn fx() -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let conn = db::open(&dir.path().join("pit.db")).unwrap();
     conn.execute(
@@ -66,9 +68,8 @@ async fn fx_with(daily_cap: Option<&str>) -> Fx {
         [],
     )
     .unwrap();
-    let tx = conn.unchecked_transaction().unwrap();
-    schedule(&tx, CAND, MOVE_START).unwrap();
-    tx.commit().unwrap();
+    // The investigator schedules outside a transaction: a plain `&Connection`.
+    assert_eq!(schedule(&conn, CAND, MOVE_START).unwrap(), 1);
     let http = Http::with_spacing(EventLog::new(dir.path()), HashMap::new())
         .with_backoff_base(Duration::from_millis(1));
     let srv = MockServer::start().await;
@@ -76,11 +77,9 @@ async fn fx_with(daily_cap: Option<&str>) -> Fx {
         rss_base: srv.uri(),
     };
     let data = dir.path().to_string_lossy().to_string();
-    let cap = daily_cap.map(str::to_string);
     let settings = Settings::from_lookup(move |k| match k {
         "ANTHROPIC_API_KEY" => Some("sk-ant-test".to_string()),
         "PIT_DATA" => Some(data.clone()),
-        "PIT_DAILY_USD_CAP" => cap.clone(),
         _ => None,
     });
     Fx {
@@ -92,10 +91,6 @@ async fn fx_with(daily_cap: Option<&str>) -> Fx {
         srv,
         ep,
     }
-}
-
-async fn fx() -> Fx {
-    fx_with(None).await
 }
 
 async fn run(f: &Fx, now: i64, run_cap_hit: bool) -> informed_pit::labels::LabelPass {
@@ -111,16 +106,6 @@ async fn run(f: &Fx, now: i64, run_cap_hit: bool) -> informed_pit::labels::Label
         search_allowed: true,
     };
     run_due(&deps, now, true, run_cap_hit).await.unwrap()
-}
-
-/// Keep only `pass`; the others are removed so a test sees one pass at a time.
-fn only_pass(f: &Fx, pass: i64) {
-    f.conn
-        .execute(
-            "DELETE FROM labels WHERE candidate_id = ?1 AND pass != ?2",
-            params![CAND, pass],
-        )
-        .unwrap();
 }
 
 fn haiku_reply(v: &Value) -> Value {
@@ -178,29 +163,54 @@ fn label_events(f: &Fx) -> Vec<Value> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------------------------------------
-
-#[tokio::test]
-async fn schedule_creates_three_pending_passes_at_offsets() {
-    let f = fx().await;
+fn label_rows(f: &Fx, candidate_id: i64) -> Vec<(i64, i64, String)> {
     let mut stmt = f
         .conn
         .prepare("SELECT pass, due_ts, status FROM labels WHERE candidate_id = ?1 ORDER BY pass")
         .unwrap();
-    let rows: Vec<(i64, i64, String)> = stmt
-        .query_map([CAND], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    stmt.query_map([candidate_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .unwrap()
         .map(Result::unwrap)
-        .collect();
-    assert_eq!(
-        rows,
-        vec![
-            (1, MOVE_START + 2 * 3600, "pending".to_string()),
-            (2, MOVE_START + 12 * 3600, "pending".to_string()),
-            (3, MOVE_START + 48 * 3600, "pending".to_string()),
-        ]
-    );
-    assert_eq!(PASS_OFFSETS_S, [7_200, 43_200, 172_800]);
+        .collect()
+}
+
+/// The dossier row `label_of` reads: `already_explained` and its sources.
+fn upsert_dossier(f: &Fx, already_explained: i64, sources: &Value) {
+    f.conn
+        .execute(
+            "INSERT INTO dossiers (candidate_id, ts, already_explained, catalyst_before_close, public_expectation, market_type, sources_json)
+             VALUES (?1, 0, ?2, 0, 'silent', 'other', ?3)
+             ON CONFLICT(candidate_id) DO UPDATE SET already_explained = excluded.already_explained,
+                                                    sources_json = excluded.sources_json",
+            params![CAND, already_explained, sources.to_string()],
+        )
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------------------
+
+/// REVIEW FOCUS 7: one pass at move start + 48 h; scheduling again changes nothing.
+#[tokio::test]
+async fn schedule_creates_one_pending_pass_at_48h_and_is_idempotent() {
+    let f = fx().await;
+    assert_eq!(PASS_OFFSETS_S, [48 * 3600]);
+    assert_eq!(PASS_SEARCHES, [3]);
+    assert_eq!(label_rows(&f, CAND), vec![(1, DUE, "pending".to_string())]);
+    // A repeat (the investigator retrying a candidate) inserts nothing, also from inside a transaction.
+    assert_eq!(schedule(&f.conn, CAND, MOVE_START).unwrap(), 0);
+    let tx = f.conn.unchecked_transaction().unwrap();
+    assert_eq!(schedule(&tx, CAND, MOVE_START + 999).unwrap(), 0);
+    tx.commit().unwrap();
+    assert_eq!(label_rows(&f, CAND), vec![(1, DUE, "pending".to_string())]);
+    // A row already answered is not reset either.
+    f.conn
+        .execute(
+            "UPDATE labels SET status = 'ok', explained = 0 WHERE candidate_id = ?1",
+            [CAND],
+        )
+        .unwrap();
+    assert_eq!(schedule(&f.conn, CAND, MOVE_START).unwrap(), 0);
+    assert_eq!(label_rows(&f, CAND), vec![(1, DUE, "ok".to_string())]);
 }
 
 fn p(status: &str, explained: Option<bool>, timing: Option<&str>) -> PassRow {
@@ -212,48 +222,36 @@ fn p(status: &str, explained: Option<bool>, timing: Option<&str>) -> PassRow {
 }
 
 #[test]
-fn derive_rules() {
+fn derive_rules_with_one_pass() {
     let ok_no = || p("ok", Some(false), None);
-    // The stored review found a public explanation: that wins over everything.
-    assert_eq!(
-        derive(Some(true), &[ok_no(), ok_no(), ok_no()]),
-        Label::ExplainedAtReview
-    );
+    // The dossier found a public explanation: that wins over everything.
+    assert_eq!(derive(Some(true), &[ok_no()]), Label::ExplainedAtReview);
     assert_eq!(
         derive(Some(true), &[p("ok", Some(true), Some("before"))]),
         Label::ExplainedAtReview
     );
-    // An ok pass explained with timing "before".
+    assert_eq!(derive(Some(true), &[]), Label::ExplainedAtReview);
+    // The ok pass explained with timing "before".
     assert_eq!(
-        derive(
-            Some(false),
-            &[ok_no(), p("ok", Some(true), Some("before")), ok_no()]
-        ),
+        derive(Some(false), &[p("ok", Some(true), Some("before"))]),
         Label::ExplainedBeforeMove
     );
     // Explained during, after or with unknown timing: explained later.
     for timing in [Some("during"), Some("after"), Some("unknown"), None] {
         assert_eq!(
-            derive(None, &[ok_no(), p("ok", Some(true), timing)]),
+            derive(None, &[p("ok", Some(true), timing)]),
             Label::ExplainedLater,
             "{timing:?}"
         );
     }
-    // All three ok and nothing explained.
-    assert_eq!(
-        derive(Some(false), &[ok_no(), ok_no(), ok_no()]),
-        Label::NeverExplained
-    );
-    assert_eq!(
-        derive(None, &[ok_no(), ok_no(), ok_no()]),
-        Label::NeverExplained
-    );
-    // Anything missing without an explanation is incomplete: pending, cap_deferred, expired, failed, error.
+    // The one pass ok and nothing explained.
+    assert_eq!(derive(Some(false), &[ok_no()]), Label::NeverExplained);
+    assert_eq!(derive(None, &[ok_no()]), Label::NeverExplained);
+    // No answer without an explanation is incomplete: no row, pending, cap_deferred, expired, failed, error.
     assert_eq!(derive(None, &[]), Label::Incomplete);
-    assert_eq!(derive(None, &[ok_no(), ok_no()]), Label::Incomplete);
     for status in ["pending", "cap_deferred", "expired", "failed", "error"] {
         assert_eq!(
-            derive(Some(false), &[ok_no(), ok_no(), p(status, None, None)]),
+            derive(Some(false), &[p(status, None, None)]),
             Label::Incomplete,
             "{status}"
         );
@@ -264,10 +262,11 @@ fn derive_rules() {
         Label::Incomplete
     );
     assert_eq!(Label::NeverExplained.as_str(), "never_explained");
+    assert_eq!(Label::ExplainedAtReview.as_str(), "explained_at_review");
 }
 
 #[tokio::test]
-async fn label_of_reads_review_and_passes() {
+async fn label_of_reads_the_dossier_and_the_pass() {
     let f = fx().await;
     assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::Incomplete);
     f.conn
@@ -277,38 +276,42 @@ async fn label_of_reads_review_and_passes() {
         )
         .unwrap();
     assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::NeverExplained);
-    // A review that says explained but names no explaining source with a URL does not count.
-    f.conn
-        .execute(
-            "INSERT INTO sonnet_reviews (candidate_id, ts, decision, kind, explained_by_public_info, sources_json)
-             VALUES (?1, 0, 'no_buy', 'search', 1, ?2)",
-            params![
-                CAND,
-                json!({"explaining": [{"url": "", "title": "no link"}], "other": [
-                    {"url": "https://other.example/x", "title": "unrelated"}]})
-                .to_string()
-            ],
-        )
-        .unwrap();
+    // A dossier that says already explained but names no explaining source with a URL does not count:
+    // the pass decides.
+    upsert_dossier(
+        &f,
+        1,
+        &json!({"explaining": [{"url": "", "title": "no link"}], "expectation": [
+            {"url": "https://other.example/x", "title": "unrelated"}]}),
+    );
     assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::NeverExplained);
+    // An explaining source with a URL under already_explained = 0 does not count either.
+    upsert_dossier(
+        &f,
+        0,
+        &json!({"explaining": [{"url": "https://news.example/fed", "title": "Fed"}], "expectation": []}),
+    );
+    assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::NeverExplained);
+    // already_explained = 1 with a URL-bearing explaining source: explained at review, whatever the pass says.
+    upsert_dossier(
+        &f,
+        1,
+        &json!({"explaining": [{"url": "https://news.example/fed", "title": "Fed",
+                                "published_at": "2026-11-18T10:00:00Z", "timing": "before"}],
+                "expectation": []}),
+    );
+    assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::ExplainedAtReview);
     f.conn
         .execute(
-            "INSERT INTO sonnet_reviews (candidate_id, ts, decision, kind, explained_by_public_info, sources_json)
-             VALUES (?1, 0, 'no_buy', 'search', 1, ?2)",
-            params![
-                CAND,
-                json!({"explaining": [{"url": "https://news.example/fed", "title": "Fed"}], "other": []})
-                    .to_string()
-            ],
+            "UPDATE labels SET status = 'pending', explained = NULL WHERE candidate_id = ?1",
+            [CAND],
         )
         .unwrap();
     assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::ExplainedAtReview);
 }
 
-#[tokio::test]
-async fn run_due_calls_haiku_with_one_search_and_stores_fields() {
-    let f = fx().await;
-    only_pass(&f, 1);
+/// Mount the market read a pass makes (title, subtitle, rules).
+async fn mount_market(f: &Fx) {
     Mock::given(method("GET"))
         .and(path("/markets/M-1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"market": {
@@ -319,6 +322,48 @@ async fn run_due_calls_haiku_with_one_search_and_stores_fields() {
             "open_interest_fp": "7.00"}})))
         .mount(&f.srv)
         .await;
+}
+
+/// The request shape is v2's proven Haiku shape: three searches, two fetches, thinking disabled, no
+/// `output_config` at all (no effort, no format), 800 output tokens, the cached system block.
+#[tokio::test]
+async fn run_due_sends_three_searches_and_no_effort() {
+    let f = fx().await;
+    mount_market(&f).await;
+    mount_haiku(
+        &f,
+        &json!({"explained": false, "explanation": "nothing", "source_url": null,
+                "source_title": null, "published_at": null, "timing": null, "confidence": 0.3}),
+    )
+    .await;
+    let out = run(&f, DUE + 60, false).await;
+    assert_eq!(out.done, 1);
+    let reqs = anthropic_requests(&f).await;
+    assert_eq!(reqs.len(), 1);
+    let body = &reqs[0];
+    assert_eq!(body["model"], "claude-haiku-5-5");
+    assert_eq!(body["max_tokens"], 800);
+    assert_eq!(
+        body["tools"],
+        json!([
+            {"type": "web_search_20260209", "name": "web_search", "max_uses": 3},
+            {"type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 2, "max_content_tokens": 8000}
+        ])
+    );
+    assert_eq!(body["thinking"], json!({"type": "disabled"}));
+    assert!(body.get("output_config").is_none(), "{body}");
+    assert!(body.get("tool_choice").is_none());
+    assert_eq!(body["system"][0]["text"], SYSTEM_PROMPT);
+    // One pass: there is never a previous answer to show.
+    let user = body["messages"][0]["content"].to_string();
+    assert!(!user.contains("<previous>"), "{user}");
+    assert!(user.contains("Hours since the move: 48"), "{user}");
+}
+
+#[tokio::test]
+async fn run_due_calls_haiku_and_stores_fields() {
+    let f = fx().await;
+    mount_market(&f).await;
     mount_haiku(
         &f,
         &json!({"explained": true, "explanation": "The Fed announced a cut.",
@@ -327,7 +372,7 @@ async fn run_due_calls_haiku_with_one_search_and_stores_fields() {
     )
     .await;
 
-    let now = MOVE_START + 2 * 3600 + 60;
+    let now = DUE + 60;
     let out = run(&f, now, false).await;
     assert_eq!(
         (out.done, out.deferred, out.errors, out.expired),
@@ -337,17 +382,6 @@ async fn run_due_calls_haiku_with_one_search_and_stores_fields() {
     let reqs = anthropic_requests(&f).await;
     assert_eq!(reqs.len(), 1);
     let body = &reqs[0];
-    assert_eq!(body["model"], "claude-haiku-5-5");
-    assert_eq!(body["max_tokens"], 800);
-    assert_eq!(
-        body["tools"][0],
-        json!({"type": "web_search_20260209", "name": "web_search", "max_uses": 2})
-    );
-    assert_eq!(
-        body["tools"][1],
-        json!({"type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 2, "max_content_tokens": 8000})
-    );
-    assert!(body["output_config"].get("effort").is_none());
     let user = body["messages"][0]["content"].to_string();
     assert!(
         user.contains("Fed decision") && user.contains("Cut by 25bp"),
@@ -401,45 +435,14 @@ async fn run_due_calls_haiku_with_one_search_and_stores_fields() {
         .query_row("SELECT role FROM llm_calls", [], |r| r.get(0))
         .unwrap();
     assert_eq!(role, "label");
-}
-
-#[tokio::test]
-async fn second_pass_sees_previous_answer_and_three_searches_on_third() {
-    let f = fx().await;
-    f.conn
-        .execute(
-            "UPDATE labels SET status = 'ok', explained = 1, explanation = 'earlier it was the Fed memo', timing = 'before'
-             WHERE candidate_id = ?1 AND pass = 1",
-            [CAND],
-        )
-        .unwrap();
-    f.conn
-        .execute(
-            "UPDATE labels SET status = 'ok', explained = 0 WHERE candidate_id = ?1 AND pass = 2",
-            [CAND],
-        )
-        .unwrap();
-    mount_haiku(
-        &f,
-        &json!({"explained": false, "explanation": "nothing", "source_url": null,
-                "source_title": null, "published_at": null, "timing": null, "confidence": 0.3}),
-    )
-    .await;
-    let out = run(&f, MOVE_START + 48 * 3600 + 1, false).await;
-    assert_eq!(out.done, 1);
-    let body = &anthropic_requests(&f).await[0];
-    assert_eq!(body["tools"][0]["max_uses"], 3);
-    // Pass 3's previous pass is pass 2 (no explanation), not pass 1.
-    let user = body["messages"][0]["content"].to_string();
-    assert!(user.contains("<previous>"), "{user}");
-    assert!(!user.contains("Fed memo"), "{user}");
+    assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::ExplainedLater);
 }
 
 #[tokio::test]
 async fn cap_deferred_pass_runs_after_utc_midnight() {
     let f = fx().await;
-    only_pass(&f, 1);
-    let d = day_start(MOVE_START);
+    // The day the pass fell due; the deferral happened at 23:00 that day.
+    let d = day_start(DUE);
     f.conn
         .execute(
             "UPDATE labels SET status = 'cap_deferred', done_ts = ?2 WHERE candidate_id = ?1",
@@ -468,8 +471,8 @@ async fn cap_deferred_pass_runs_after_utc_midnight() {
 #[tokio::test]
 async fn expires_after_seven_days_overdue() {
     let f = fx().await;
-    only_pass(&f, 1);
     let due = MOVE_START + PASS_OFFSETS_S[0];
+    assert_eq!(due, DUE);
     // Exactly at the limit it still runs; one second later it is expired.
     mount_haiku(
         &f,
@@ -493,21 +496,19 @@ async fn expires_after_seven_days_overdue() {
 #[tokio::test]
 async fn at_the_overdue_limit_the_pass_still_runs() {
     let f = fx().await;
-    only_pass(&f, 1);
     mount_haiku(
         &f,
         &json!({"explained": false, "explanation": "none", "confidence": 0.5}),
     )
     .await;
-    let out = run(&f, MOVE_START + PASS_OFFSETS_S[0] + OVERDUE_EXPIRE_S, false).await;
+    let out = run(&f, DUE + OVERDUE_EXPIRE_S, false).await;
     assert_eq!((out.done, out.expired), (1, 0));
 }
 
 #[tokio::test]
 async fn run_cap_expires_with_reason() {
     let f = fx().await;
-    only_pass(&f, 1);
-    let out = run(&f, MOVE_START + 3 * 3600, true).await;
+    let out = run(&f, DUE + 3600, true).await;
     assert_eq!((out.expired, out.done), (1, 0));
     assert!(anthropic_requests(&f).await.is_empty());
     let r = row(&f, 1);
@@ -515,11 +516,25 @@ async fn run_cap_expires_with_reason() {
     assert_eq!(label_events(&f)[0]["reason"], "run_cap");
 }
 
+/// REVIEW FOCUS 2: at $1.50 spent today (the default day cap) the governor refuses the pass before any
+/// request; the pass is `cap_deferred` with reason `day` and the batch stops there.
 #[tokio::test]
-async fn day_cap_hit_defers_the_pass_and_stops_the_batch() {
-    // A cap too small for any call: the governor refuses before a request is sent.
-    let f = fx_with(Some("0.000001")).await;
-    // Pass 1 of two candidates would both be due.
+async fn day_cap_hit_defers_the_pass_and_stops_the_batch_at_1_50() {
+    let f = fx().await;
+    assert_eq!(f.settings.daily_usd_cap, 1.50);
+    // The governor sums today's spend by the wall clock.
+    let wall_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    f.conn
+        .execute(
+            "INSERT INTO llm_calls (ts, role, model_requested, cost_usd, status)
+             VALUES (?1, 'dossier', 'claude-haiku-5-5', 1.50, 'ok')",
+            [wall_now],
+        )
+        .unwrap();
+    // The passes of two candidates are due.
     f.conn
         .execute(
             "INSERT INTO candidates (id, event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts)
@@ -527,13 +542,21 @@ async fn day_cap_hit_defers_the_pass_and_stops_the_batch() {
             [MOVE_START],
         )
         .unwrap();
-    let tx = f.conn.unchecked_transaction().unwrap();
-    schedule(&tx, 2, MOVE_START).unwrap();
-    tx.commit().unwrap();
-    let now = MOVE_START + 3 * 3600;
+    assert_eq!(schedule(&f.conn, 2, MOVE_START).unwrap(), 1);
+    mount_haiku(
+        &f,
+        &json!({"explained": false, "explanation": "none", "confidence": 0.5}),
+    )
+    .await;
+    let now = DUE + 3600;
     let out = run(&f, now, false).await;
     assert_eq!((out.deferred, out.done), (1, 0));
     assert!(anthropic_requests(&f).await.is_empty());
+    let r = row(&f, 1);
+    assert_eq!(
+        (r.0.as_str(), r.1.as_deref()),
+        ("cap_deferred", Some("day"))
+    );
     let deferred: i64 = f
         .conn
         .query_row(
@@ -543,30 +566,26 @@ async fn day_cap_hit_defers_the_pass_and_stops_the_batch() {
         )
         .unwrap();
     assert_eq!(deferred, 1);
-    // The second candidate's pass 1 was never touched.
-    let pending: i64 = f
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM labels WHERE status = 'pending' AND pass = 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(pending, 1);
-    assert_eq!(label_events(&f).len(), 1);
+    // The second candidate's pass was never touched.
+    assert_eq!(label_rows(&f, 2), vec![(1, DUE, "pending".to_string())]);
+    let ev = label_events(&f);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(
+        (ev[0]["status"].as_str(), ev[0]["reason"].as_str()),
+        (Some("cap_deferred"), Some("day"))
+    );
 }
 
 #[tokio::test]
 async fn errors_retry_after_a_delay_and_fail_after_max_attempts() {
     let f = fx().await;
-    only_pass(&f, 1);
     // A reply that is not the JSON object asked for.
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
         .respond_with(ResponseTemplate::new(200).set_body_json(haiku_reply(&json!(["nope"]))))
         .mount(&f.srv)
         .await;
-    let mut now = MOVE_START + 3 * 3600;
+    let mut now = DUE + 3600;
     for attempt in 1..=MAX_ATTEMPTS {
         let out = run(&f, now, false).await;
         assert_eq!((out.errors, out.done), (1, 0), "attempt {attempt}");
@@ -600,7 +619,8 @@ async fn errors_retry_after_a_delay_and_fail_after_max_attempts() {
 #[tokio::test]
 async fn at_most_ten_passes_per_call_oldest_first() {
     let f = fx().await;
-    for id in 2..=6 {
+    // Ten more candidates with one pass each, each due a second later than the one before.
+    for id in 2..=11 {
         f.conn
             .execute(
                 "INSERT INTO candidates (id, event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts)
@@ -608,29 +628,29 @@ async fn at_most_ten_passes_per_call_oldest_first() {
                 params![id, MOVE_START + id],
             )
             .unwrap();
-        let tx = f.conn.unchecked_transaction().unwrap();
-        schedule(&tx, id, MOVE_START + id).unwrap();
-        tx.commit().unwrap();
+        assert_eq!(schedule(&f.conn, id, MOVE_START + id).unwrap(), 1);
     }
     mount_haiku(
         &f,
         &json!({"explained": false, "explanation": "none", "confidence": 0.5}),
     )
     .await;
-    // 6 candidates x 3 passes = 18 due.
-    let now = MOVE_START + 60 * 3600;
+    // 11 candidates x 1 pass = 11 due.
+    let now = DUE + 3600;
     let out = run(&f, now, false).await;
     assert_eq!(out.done, 10);
-    // Pass 1 and pass 2 of every candidate are older than any pass 3.
-    let pass3_done: i64 = f
-        .conn
-        .query_row(
-            "SELECT COUNT(*) FROM labels WHERE pass = 3 AND status = 'ok'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(pass3_done, 0);
+    // The newest candidate's pass (the latest due) is the one left over.
+    let left: Vec<i64> = {
+        let mut stmt = f
+            .conn
+            .prepare("SELECT candidate_id FROM labels WHERE status = 'pending'")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(left, vec![11]);
 }
 
 #[test]
@@ -731,20 +751,6 @@ fn prompt_searches_up_to_now_not_just_before_the_move() {
     assert!(SYSTEM_PROMPT.contains("An explanation without a source URL does not count"));
 }
 
-/// Mount the market read a pass makes (title, subtitle, rules).
-async fn mount_market(f: &Fx) {
-    Mock::given(method("GET"))
-        .and(path("/markets/M-1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"market": {
-            "ticker": "M-1", "event_ticker": "EV", "title": "Fed decision", "yes_sub_title": "Cut by 25bp",
-            "rules_primary": "Resolves yes if the Fed cuts.", "close_time": "2026-12-01T00:00:00Z",
-            "status": "active", "result": "", "yes_bid_dollars": "0.6000", "yes_ask_dollars": "0.6400",
-            "last_price_dollars": "0.6200", "volume_fp": "10.00", "volume_24h_fp": "5.00",
-            "open_interest_fp": "7.00"}})))
-        .mount(&f.srv)
-        .await;
-}
-
 type Stored = (
     String,
     Option<String>,
@@ -777,7 +783,6 @@ fn stored(f: &Fx, pass: i64) -> Stored {
 #[tokio::test]
 async fn a_source_is_stored_even_when_the_reply_says_not_explained() {
     let f = fx().await;
-    only_pass(&f, 1);
     mount_market(&f).await;
     mount_haiku(
         &f,
@@ -786,7 +791,7 @@ async fn a_source_is_stored_even_when_the_reply_says_not_explained() {
                 "published_at": "2026-11-18 14:20", "timing": "after", "confidence": 0.3}),
     )
     .await;
-    let out = run(&f, MOVE_START + 2 * 3600 + 60, false).await;
+    let out = run(&f, DUE + 60, false).await;
     assert_eq!(out.done, 1);
     let r = stored(&f, 1);
     assert_eq!(r.0, "ok");
@@ -817,7 +822,6 @@ async fn a_source_is_stored_even_when_the_reply_says_not_explained() {
 #[tokio::test]
 async fn explained_without_a_source_url_is_not_explained() {
     let f = fx().await;
-    only_pass(&f, 1);
     mount_market(&f).await;
     mount_haiku(
         &f,
@@ -825,7 +829,7 @@ async fn explained_without_a_source_url_is_not_explained() {
                 "source_title": null, "published_at": null, "timing": "before", "confidence": 0.7}),
     )
     .await;
-    let out = run(&f, MOVE_START + 2 * 3600 + 60, false).await;
+    let out = run(&f, DUE + 60, false).await;
     assert_eq!(out.done, 1);
     let r = stored(&f, 1);
     assert_eq!(r.0, "ok");
@@ -837,15 +841,7 @@ async fn explained_without_a_source_url_is_not_explained() {
         (r.4.as_deref(), r.5.as_deref()),
         (Some("before"), Some("before"))
     );
-    // With the other two passes answered "not explained", the candidate is never explained (not "before").
-    for pass in [2, 3] {
-        f.conn
-            .execute(
-                "INSERT INTO labels (candidate_id, pass, due_ts, status, explained) VALUES (?1, ?2, 0, 'ok', 0)",
-                params![CAND, pass],
-            )
-            .unwrap();
-    }
+    // The one pass answered "not explained" without a source: the candidate is never explained (not "before").
     assert_eq!(label_of(&f.conn, CAND).unwrap(), Label::NeverExplained);
     // An `ok` pass explained without a URL cannot exist.
     let bad: i64 = f
@@ -868,7 +864,6 @@ async fn timing_comes_from_published_at_before_during_after() {
         ("2026-11-18T14:10:00Z", "unknown", "during"),
     ] {
         let f = fx().await;
-        only_pass(&f, 1);
         mount_market(&f).await;
         mount_haiku(
             &f,
@@ -876,7 +871,7 @@ async fn timing_comes_from_published_at_before_during_after() {
                     "source_title": "A", "published_at": published, "timing": model, "confidence": 0.9}),
         )
         .await;
-        run(&f, MOVE_START + 2 * 3600 + 60, false).await;
+        run(&f, DUE + 60, false).await;
         let r = stored(&f, 1);
         assert_eq!(r.2, 1);
         assert_eq!(
