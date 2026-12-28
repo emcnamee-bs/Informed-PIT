@@ -1,31 +1,26 @@
-//! Per-candidate investigation: the policy runner (spec sections 7 and 8.3).
+//! Per-candidate investigation: the policy runner (spec sections 4 and 7).
 //!
 //! [`run_one`] takes one `queued` candidate to `decided` (or back to `queued` for a retry):
 //!
-//! queued -> investigating -> load, live markets, one Bing RSS request (stored, not read) -> P1, P0, P2, P3
-//! ([`policy::RUN_ORDER`]: P1 needs no review and decides first) each decide into their own ledger -> decided
-//! (reason `buys=<n>`).
+//! queued -> investigating -> load, live markets, one Bing RSS request (stored, not read) -> Q0, Q1, Q2
+//! ([`Policy::ALL`]) each decide into their own ledger -> decided (reason `buys=<n>`).
 //!
 //! - **One row per policy.** Every policy writes exactly one `policy_decisions` row per candidate (with an
 //!   `events` row `policy_decision` and a JSONL line), whatever happens to it: a buy with its `trade_id`, or a
-//!   `no_buy` with its reason (`prefilter:<why>`, `sonnet_no_buy`, `probability`, `stale`,
-//!   `cap_skipped:<scope>`, `review_error`, `market_unavailable`, `size_too_small`, `run_ended`,
-//!   `paper_<why>`, ...). A retry skips the policies that already have their row.
-//! - **Reviews.** P0 always gets the run-1 review ([`review::review_v1`]); P2 the v2 bars review and P3 the
-//!   search review ([`review::review_v2`]), each only when the R4 prefilter passes, and P3 only while
-//!   [`Deps::search_allowed`] (else `cap_skipped:search_pressure`). A review refused by the spend governor is
-//!   that policy's `cap_skipped:<scope>`; a P2/P3 review whose tool loop or bad-JSON retry would start after the
-//!   candidate's deadline (`created_ts + MAX_ELAPSED_S`) is that policy's `stale` (detail
-//!   `{"stage":"review_deadline"}`); any other failed review is that policy's `review_error`. None is retried,
-//!   nor does it stop the other policies.
+//!   `no_buy` with its reason (`prefilter:<why>`, `no_decision`, `stale`, `market_unavailable`,
+//!   `size_too_small`, `run_ended`, `paper_<why>`, ...). A retry skips the policies that already have their row.
 //! - **Decision time and staleness** (spec section 7). Each policy decides on its own snapshot of the best
-//!   market: at its turn, and again (fresh from Kalshi) when its review returns. The prefilter, the limit and
-//!   the size use the live side mid of that snapshot. A policy that is stale at its decision time (more than
-//!   [`MAX_ELAPSED_S`] after the candidate was created, or the best market's mid back at or past the move's
-//!   starting price) records `no_buy` / `stale` for itself; the candidate and the other policies go on.
+//!   market: at its turn, fresh from Kalshi. The prefilter, the limit and the size use the live side mid of
+//!   that snapshot. A policy that is stale at its decision time (more than [`MAX_ELAPSED_S`] after the
+//!   candidate was created, or the best market's mid back at or past the move's starting price) records
+//!   `no_buy` / `stale` for itself; the candidate and the other policies go on.
 //! - **Other errors** (database, Kalshi market reads) re-queue the candidate with a backoff of 1, 4 and 16
 //!   minutes ([`RETRY_BACKOFF_S`]; honoured by [`crate::candidates::next_queued`]); the fourth failure is
 //!   `failed`. Every status change is a `candidate_state` row in `events` (and a JSONL line).
+//!
+//! **Scaffold (Task 2 of the v3 build):** Q0 decides on R5 alone and opens the taker shadow fill; Q1 and Q2
+//! record `no_buy` / `no_decision` (detail `{"scaffold": true}`) until the dossier and decision calls land
+//! (Task 6 replaces [`pipeline`] and [`run_policy`]; [`build_input`] already yields the v3 [`Investigation`]).
 //!
 //! Single-threaded by design: the SQLite connection is not `Send`, and candidates are handled one at a time.
 
@@ -41,11 +36,11 @@ use crate::eventlog::EventLog;
 use crate::features::{self, OrderFlow};
 use crate::http::Http;
 use crate::kalshi::{Client, Market, Side};
-use crate::llm::{Llm, LlmError};
+use crate::llm::Llm;
 use crate::news::{self, NewsEndpoints};
 use crate::paper::{self, OpenOutcome};
-use crate::policy::{self, FillRule, Policy, PrefilterInput, ReviewKind, ReviewOutcome};
-use crate::review::{self, Branch, Coverage, ReviewBar, ReviewInput, ReviewInputV2, ReviewMarket};
+use crate::policy::{self, Policy, PrefilterInput};
+use crate::review::{Investigation, ReviewBar, ReviewMarket};
 use crate::score;
 use crate::watcher::mid_c;
 
@@ -53,12 +48,8 @@ use crate::watcher::mid_c;
 pub const MAX_ELAPSED_S: i64 = 20 * 60;
 /// Wait before retry 1, 2 and 3 after a failed attempt; the failure after the third retry is final.
 pub const RETRY_BACKOFF_S: [i64; 3] = [60, 4 * 60, 16 * 60];
-/// Bars shown to Sonnet start this many minutes before the move started.
+/// Bars shown to the models start this many minutes before the move started.
 const BARS_LEAD_MIN: i64 = 15;
-/// P0's run-1 fill: up to this many contracts, at no more than this price, one open trade per event.
-const RUN1_TARGET: i64 = 25;
-const RUN1_MAX_PRICE_C: u32 = 92;
-const RUN1_MAX_OPEN_PER_EVENT: i64 = 1;
 
 /// How [`run_one`] left the candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,8 +81,8 @@ pub struct Deps<'a> {
     pub news: &'a NewsEndpoints,
     pub kalshi_base: &'a str,
     pub anthropic_base: &'a str,
-    /// P3's search review may run (the loop's search-pressure rule); `false` records P3 as
-    /// `cap_skipped:search_pressure`.
+    /// A new dossier may be built (the loop's search-pressure rule, 80 % of either cap); `false` records Q1
+    /// and Q2 as `cap_skipped:search_pressure` unless a dossier is already stored.
     pub search_allowed: bool,
 }
 
@@ -411,7 +402,7 @@ async fn pipeline(
     let members = load_members(conn, id)?;
     let tickers: Vec<String> = members.iter().map(|m| m.ticker.clone()).collect();
     let done = decided_policies(conn, id)?;
-    let todo: Vec<Policy> = policy::RUN_ORDER
+    let todo: Vec<Policy> = Policy::ALL
         .into_iter()
         .filter(|p| !done.contains(p.as_str()))
         .collect();
@@ -436,17 +427,6 @@ async fn pipeline(
     if !searched {
         news::search_title(deps.http, conn, deps.log, deps.news, &best_market.title, id).await;
     }
-    // P0's run-1 prompt reports the search as run 1 did for a candidate with no kept articles.
-    let rss_ok: bool = conn.query_row(
-        "SELECT COALESCE((SELECT ok FROM searches WHERE candidate_id = ?1 ORDER BY id DESC LIMIT 1), 0)",
-        [id],
-        |r| r.get(0),
-    )?;
-    let coverage = Coverage {
-        rss_ok: u32::from(rss_ok),
-        rss_failed: u32::from(!rss_ok),
-        ..Coverage::default()
-    };
 
     let input = build_input(conn, cand, &members, &markets, now_fn())?;
     let mut first = Some(markets);
@@ -456,10 +436,7 @@ async fn pipeline(
             Some(m) => m,
             None => fetch_markets(deps, &tickers).await?,
         };
-        let row = run_policy(
-            deps, llm, cand, &members, &input, &coverage, policy, markets, now_fn,
-        )
-        .await?;
+        let row = run_policy(deps, llm, cand, &members, &input, policy, markets, now_fn).await?;
         record(deps.conn, deps.log, cand.id, cand.direction, row, now_fn())?;
     }
     Ok(count_buys(conn, id)?)
@@ -474,7 +451,7 @@ struct View {
     stale: Option<Value>,
 }
 
-/// The view of `best` (whose live market is `m`) at `now`. The prefilter reads the live side mid, the close
+/// The view of `best` (whose live market is `m`) at `now`. The R5 prefilter reads the live side mid, the close
 /// time, the candidate's series tag and the best member's largest print; without a quote it fails as
 /// `no_price`.
 fn view(cand: &Candidate, best: &Member, m: &Market, now: i64) -> View {
@@ -511,109 +488,45 @@ fn view(cand: &Candidate, best: &Member, m: &Market, now: i64) -> View {
 }
 
 /// One policy's decision on the candidate, as its `policy_decisions` row. `markets` is the snapshot the
-/// policy starts from. Per-policy problems (a failed or refused review, staleness, a refused fill) are rows;
-/// only database and Kalshi read errors are `Err`.
+/// policy decides on. Per-policy problems (staleness, a refused fill) are rows; only database and Kalshi read
+/// errors are `Err`. Scaffold: Q0 buys on R5 alone; Q1 and Q2 have no decision call yet.
 #[allow(clippy::too_many_arguments)]
 async fn run_policy(
     deps: &Deps<'_>,
-    llm: &Llm<'_>,
+    _llm: &Llm<'_>,
     cand: &Candidate,
     members: &[Member],
-    input: &ReviewInputV2,
-    coverage: &Coverage,
+    _input: &Investigation,
     policy: Policy,
-    mut markets: HashMap<String, Market>,
+    markets: HashMap<String, Market>,
     now_fn: &dyn Fn() -> i64,
 ) -> Result<Row> {
     let best = &members[0];
     let mut row = Row::new(policy);
-    let unavailable = || json!({"ticker": best.ticker});
     let Some(m) = markets.get(&best.ticker) else {
-        return Ok(row.no_buy("market_unavailable", unavailable()));
+        return Ok(row.no_buy("market_unavailable", json!({"ticker": best.ticker})));
     };
     let mut v = view(cand, best, m, now_fn());
     row.seen(v.prefilter, v.side_mid_c);
     if let Some(why) = v.stale.take() {
         return Ok(row.no_buy("stale", why));
     }
-
-    // The review, if the policy has one and the prefilter lets it run.
-    let mut outcome: Option<ReviewOutcome> = None;
-    let mut review_ticker: Option<String> = None;
-    if let Some(kind) = policy.review_kind() {
-        let gated = kind != ReviewKind::BarsV1;
-        if !(gated && v.prefilter.is_err()) {
-            if kind == ReviewKind::Search && !deps.search_allowed {
-                return Ok(row.no_buy("cap_skipped:search_pressure", json!({})));
-            }
-            let started = now_fn();
-            match review(llm, deps.conn, cand, members, input, coverage, kind).await {
-                Ok(r) => {
-                    row.review_id = Some(r.review_id);
-                    row.detail = json!({"review": r.detail});
-                    outcome = Some(r.outcome);
-                    review_ticker = r.ticker;
-                }
-                Err(LlmError::CapHit { scope }) => {
-                    return Ok(row.no_buy(format!("cap_skipped:{scope}"), json!({})));
-                }
-                Err(LlmError::Deadline) => {
-                    return Ok(row.no_buy("stale", json!({"stage": "review_deadline"})));
-                }
-                Err(e) => {
-                    return Ok(row.no_buy("review_error", json!({"error": e.to_string()})));
-                }
-            }
-            // The policy decides when its review returns, on a fresh snapshot.
-            markets = fetch_markets(deps, &member_tickers(members)).await?;
-            let Some(m) = markets.get(&best.ticker) else {
-                return Ok(row.no_buy("market_unavailable", unavailable()));
-            };
-            v = view(cand, best, m, now_fn());
-            row.seen(v.prefilter, v.side_mid_c);
-            if let Some(mut why) = v.stale.take() {
-                why["review_s"] = json!(now_fn() - started);
-                return Ok(row.no_buy("stale", why));
-            }
-        }
-    }
-
-    // The policy rules. The limit only matters to P2/P3's probability margin, which needs a price (the
-    // prefilter fails without one).
-    let limit = v.side_mid_c.map(policy::limit_c).unwrap_or(99);
-    if let Err(reason) = policy::decide(policy, v.prefilter, outcome.as_ref(), limit) {
-        return Ok(row.no_buy(reason.as_string(), json!({})));
-    }
-    let ticker = match policy.review_kind() {
-        None => best.ticker.clone(),
-        // `decide` only buys on a review naming a member ticker.
-        Some(_) => review_ticker.unwrap_or_else(|| best.ticker.clone()),
-    };
-    row.ticker = Some(ticker.clone());
-    // The prefilter and the margin were checked on the best member; a filtered policy buying another member
-    // checks them again on that member's own price, close time and largest print (P0 has no prefilter).
-    if policy.uses_prefilter() && ticker != best.ticker {
-        let chosen = members
-            .iter()
-            .find(|m| m.ticker == ticker)
-            .expect("decide only buys a member ticker");
-        let Some(m) = markets.get(&ticker) else {
-            return Ok(row.no_buy("market_unavailable", json!({"ticker": ticker})));
+    // The probability margin is checked against the maker limit, which needs a price (the prefilter fails
+    // without one).
+    let limit = v.side_mid_c.map(policy::limit_maker_c).unwrap_or(99);
+    if let Err(reason) = policy::decide(policy, v.prefilter, None, limit) {
+        let detail = if policy.uses_llm() {
+            json!({"scaffold": true})
+        } else {
+            json!({})
         };
-        let cv = view(cand, chosen, m, now_fn());
-        row.seen(cv.prefilter, cv.side_mid_c);
-        let limit = cv.side_mid_c.map(policy::limit_c).unwrap_or(99);
-        if let Err(reason) = policy::decide(policy, cv.prefilter, outcome.as_ref(), limit) {
-            return Ok(row.no_buy(
-                reason.as_string(),
-                json!({"best_member_passed": true, "best_ticker": best.ticker}),
-            ));
-        }
+        return Ok(row.no_buy(reason.as_string(), detail));
     }
-    open_trade(deps, cand, row, &ticker, &markets, now_fn).await
+    open_trade(deps, cand, row, &best.ticker, &markets, now_fn).await
 }
 
-/// Buy `ticker` for `row.policy` with the policy's fill rule, and finish the row.
+/// Buy `ticker` for `row.policy` with the taker shadow fill (a book walk to the taker limit for the fixed-risk
+/// size), and finish the row.
 async fn open_trade(
     deps: &Deps<'_>,
     cand: &Candidate,
@@ -628,7 +541,8 @@ async fn open_trade(
     let existing: Option<i64> = deps
         .conn
         .query_row(
-            "SELECT id FROM paper_trades WHERE candidate_id = ?1 AND policy = ?2 ORDER BY id LIMIT 1",
+            "SELECT id FROM paper_trades WHERE candidate_id = ?1 AND policy = ?2 AND fill_kind = 'taker'
+             ORDER BY id LIMIT 1",
             params![cand.id, row.policy.as_str()],
             |r| r.get(0),
         )
@@ -644,25 +558,12 @@ async fn open_trade(
         return Ok(row.no_buy("no_price", json!({"ticker": ticker})));
     };
     row.side_mid_c = Some(side_mid);
-    let (fill, target, max_price_c, max_open, min_contracts) = match row.policy.fill() {
-        FillRule::Run1BookWalk => (
-            "run1_book_walk",
-            RUN1_TARGET,
-            RUN1_MAX_PRICE_C,
-            RUN1_MAX_OPEN_PER_EVENT,
-            1,
-        ),
-        FillRule::Limit => (
-            "limit",
-            policy::fixed_risk_contracts(side_mid),
-            policy::limit_c(side_mid),
-            policy::MAX_OPEN_PER_EVENT,
-            policy::MIN_CONTRACTS,
-        ),
-    };
-    row.limit_c = Some(max_price_c);
+    let target = policy::fixed_risk_contracts(side_mid);
+    let max_price_c = policy::limit_taker_c(side_mid);
+    row.limit_c = Some(policy::limit_maker_c(side_mid));
     row.size = Some(target);
-    let detail = json!({"fill": fill, "max_open_per_event": max_open});
+    let detail = json!({"fill": "taker", "limit_taker_c": max_price_c,
+                        "max_open_per_event": policy::MAX_OPEN_PER_EVENT});
     if target == 0 {
         return Ok(row.no_buy("size_too_small", detail));
     }
@@ -681,8 +582,8 @@ async fn open_trade(
         side: cand.direction,
         target,
         max_price_c,
-        max_open_per_event: max_open,
-        min_contracts,
+        max_open_per_event: policy::MAX_OPEN_PER_EVENT,
+        min_contracts: policy::MIN_CONTRACTS,
         now,
     };
     match paper::open_outcome(&deps.kalshi(), deps.conn, deps.log, &request).await? {
@@ -706,88 +607,16 @@ async fn open_trade(
     }
 }
 
-fn member_tickers(members: &[Member]) -> Vec<String> {
-    members.iter().map(|m| m.ticker.clone()).collect()
-}
-
-/// A review's result in the terms the runner needs.
-struct Reviewed {
-    review_id: i64,
-    outcome: ReviewOutcome,
-    /// The market Sonnet named.
-    ticker: Option<String>,
-    /// What to keep on the decision row.
-    detail: Value,
-}
-
-/// Run the `kind` review. P0's `bars_v1` is the run-1 prompt with no articles (what run 1 sent when it kept
-/// none): branch `unexplained`, no verdicts, `coverage` from the one Bing request (nothing kept or dropped),
-/// no evidence fingerprint.
-async fn review(
-    llm: &Llm<'_>,
-    conn: &Connection,
-    cand: &Candidate,
-    members: &[Member],
-    input: &ReviewInputV2,
-    coverage: &Coverage,
-    kind: ReviewKind,
-) -> Result<Reviewed, LlmError> {
-    let tickers = member_tickers(members);
-    match kind {
-        ReviewKind::BarsV1 => {
-            let v1 = ReviewInput {
-                branch: Branch::Unexplained,
-                direction: cand.direction,
-                move_start_ts: cand.move_start_ts,
-                markets: input.markets.clone(),
-                bars_ticker: input.bars_ticker.clone(),
-                bars: input.bars.clone(),
-                verdicts: Vec::new(),
-                relevant_articles: Vec::new(),
-                coverage: coverage.clone(),
-                evidence_fp: String::new(),
-            };
-            let r = review::review_v1(llm, conn, cand.id, &v1).await?;
-            let review_id: i64 = conn.query_row(
-                "SELECT MAX(id) FROM sonnet_reviews WHERE candidate_id = ?1 AND kind = 'bars_v1'",
-                [cand.id],
-                |row| row.get(0),
-            )?;
-            Ok(Reviewed {
-                review_id,
-                outcome: review::outcome_v1(&r, cand.direction, &tickers),
-                ticker: r.ticker.clone(),
-                detail: json!({"kind": "bars_v1", "decision": r.decision, "ticker": r.ticker,
-                               "hallucination_found": r.hallucination_found,
-                               "explained_by_public_info": r.explained_by_public_info}),
-            })
-        }
-        ReviewKind::BarsV2 | ReviewKind::Search => {
-            // No resume or retry starts after the moment the policy would be stale anyway.
-            let deadline = cand.created_ts + MAX_ELAPSED_S;
-            let (review_id, r) =
-                review::review_v2_until(llm, conn, cand.id, kind, input, Some(deadline)).await?;
-            Ok(Reviewed {
-                review_id,
-                outcome: review::outcome_v2(&r, cand.direction, &tickers),
-                ticker: r.ticker.clone(),
-                detail: json!({"kind": if kind == ReviewKind::Search { "search" } else { "bars_v2" },
-                               "decision": r.decision, "ticker": r.ticker, "probability": r.probability,
-                               "explained_by_public_info": r.explained_by_public_info}),
-            })
-        }
-    }
-}
-
-/// What every review is shown, built once per candidate: the member markets with their live mids, the best
-/// member's bars from [`BARS_LEAD_MIN`] minutes before the move, its order flow and the series tag.
+/// What the dossier and the decisions are shown, built once per candidate: the member markets with their
+/// live mids, the best member's bars from [`BARS_LEAD_MIN`] minutes before the move, its order flow, the
+/// series tag and the best market's close time.
 fn build_input(
     conn: &Connection,
     cand: &Candidate,
     members: &[Member],
     markets: &HashMap<String, Market>,
     now: i64,
-) -> Result<ReviewInputV2> {
+) -> Result<Investigation> {
     let review_markets = members
         .iter()
         .map(|m| {
@@ -820,7 +649,7 @@ fn build_input(
             taker_no: b.taker_no,
         })
         .collect();
-    Ok(ReviewInputV2 {
+    Ok(Investigation {
         direction: cand.direction,
         move_start_ts: cand.move_start_ts,
         now,
@@ -829,5 +658,6 @@ fn build_input(
         bars,
         flow: best.flow,
         series_tag: cand.series_tag.clone(),
+        close_ts: markets.get(&best.ticker).map(|m| m.close_ts),
     })
 }

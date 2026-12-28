@@ -1,10 +1,10 @@
 //! The investigator as a policy runner, end to end, every external service mocked: Kalshi (markets, market,
-//! order book), Bing RSS (one request, not read) and Anthropic (P0's run-1 review, P2's bars review, P3's
-//! search review). Each policy writes exactly one `policy_decisions` row per candidate.
+//! order book), Bing RSS (one request, not read) and Anthropic (counted; the Task 2 scaffold makes no model
+//! call). Each policy writes exactly one `policy_decisions` row per candidate.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use informed_pit::candidates::next_queued;
@@ -14,11 +14,10 @@ use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
 use informed_pit::investigate::{recover_on_boot, run_one, Deps, FinalStatus, MAX_ELAPSED_S};
 use informed_pit::news::NewsEndpoints;
-use informed_pit::review::SYSTEM_PROMPT_V1;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// Move started 2026-11-18 14:00 UTC.
@@ -46,7 +45,7 @@ async fn fx() -> Fx {
     conn.execute(
         "INSERT INTO candidates (id, event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts,
              best_to_c, from_c, series_tag, features_json)
-         VALUES (?1, 'EV', 'yes', ?2, 92, 'queued', ?3, ?3, 62, 40, 'news', ?4)",
+         VALUES (?1, 'EV', 'yes', ?2, 92, 'queued', ?3, ?3, 56, 40, 'news', ?4)",
         params![
             CAND,
             MOVE_START,
@@ -58,7 +57,7 @@ async fn fx() -> Fx {
     .unwrap();
     // The best market, and a late joiner with a lower score (and a flow that would fail the prefilter).
     for (ticker, total, from_c, to_c, max_print) in
-        [("M-2", 85.0, 30, 45, 5000), ("M-1", 92.0, 40, 62, 50)]
+        [("M-2", 85.0, 30, 45, 5000), ("M-1", 92.0, 40, 56, 50)]
     {
         conn.execute(
             "INSERT INTO candidate_markets (candidate_id, ticker, score_json) VALUES (?1, ?2, ?3)",
@@ -80,8 +79,8 @@ async fn fx() -> Fx {
         e = MOVE_START - 3600 + 30 * 86_400
     ))
     .unwrap();
-    // A few minute snapshots of the move for the Sonnet bars.
-    for (i, mid) in [(0i64, 40.0), (10, 50.0), (20, 58.0), (30, 62.0)] {
+    // A few minute snapshots of the move for the bars.
+    for (i, mid) in [(0i64, 40.0), (10, 48.0), (20, 53.0), (30, 56.0)] {
         conn.execute(
             "INSERT INTO snapshots (ticker, ts, yes_bid_c, yes_ask_c, last_c, volume, mid_c) VALUES ('M-1', ?1, ?2, ?2, ?2, ?3, ?2)",
             params![MOVE_START + i * 60, mid, 100.0 + i as f64 * 10.0],
@@ -137,106 +136,28 @@ async fn run(fx: &Fx) -> FinalStatus {
 // Mocks
 // ---------------------------------------------------------------------------------------------------------
 
-fn reply(v: &Value) -> Value {
-    json!({
-        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5-5",
-        "content": [{"type": "text", "text": v.to_string()}],
-        "stop_reason": "end_turn",
-        "usage": {"input_tokens": 800, "output_tokens": 90}
-    })
+/// Every Anthropic request is counted and refused (400): the scaffold investigator must make none.
+struct Anthropic {
+    seen: Arc<AtomicUsize>,
 }
 
-/// A run-1 (P0) answer.
-fn v1(decision: &str, ticker: Option<&str>) -> Value {
-    json!({"haiku_errors": [], "hallucination_found": false, "explained_by_public_info": false,
-           "explaining_articles": [], "decision": decision, "side": "yes", "ticker": ticker,
-           "reason": "no public news explains a move this fast"})
-}
-
-/// A v2 (P2 / P3) answer.
-fn v2(decision: &str, probability: f64) -> Value {
-    v2_on(
-        decision,
-        probability,
-        if decision == "buy" { Some("M-1") } else { None },
-    )
-}
-
-/// A v2 answer naming `ticker`.
-fn v2_on(decision: &str, probability: f64, ticker: Option<&str>) -> Value {
-    json!({"explained_by_public_info": false, "explaining_sources": [], "other_sources": [],
-           "decision": decision, "side": "yes", "ticker": ticker,
-           "probability": probability, "reason": "nothing public explains it"})
-}
-
-/// Which review a request is: P3 carries the tools, P2 the v2 bars prompt, P0 the run-1 prompt.
-fn kind_of(body: &str) -> &'static str {
-    if body.contains("web_search_20260209") {
-        "P3"
-    } else if body.contains("there is no news search") {
-        "P2"
-    } else if body.contains("You are the verifier in a paper-trading study") {
-        "P0"
-    } else {
-        "other"
+impl Respond for Anthropic {
+    fn respond(&self, _req: &Request) -> ResponseTemplate {
+        self.seen.fetch_add(1, Ordering::SeqCst);
+        ResponseTemplate::new(400).set_body_json(
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": "nope"}}),
+        )
     }
 }
 
-/// Every Anthropic request, answered per review kind. `None` answers 400 (a non-retryable API error). When
-/// `bump_on_p3` is set, the clock jumps there as P3's review is served.
-struct Sonnet {
-    answers: HashMap<&'static str, Option<Value>>,
-    seen: Arc<Mutex<Vec<(&'static str, Value)>>>,
-    clock: Arc<AtomicI64>,
-    bump_on_p3: Option<i64>,
-}
-
-impl Respond for Sonnet {
-    fn respond(&self, req: &Request) -> ResponseTemplate {
-        let text = String::from_utf8_lossy(&req.body).into_owned();
-        let kind = kind_of(&text);
-        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        self.seen.lock().unwrap().push((kind, body));
-        if kind == "P3" {
-            if let Some(to) = self.bump_on_p3 {
-                self.clock.store(to, Ordering::SeqCst);
-            }
-        }
-        match self.answers.get(kind).cloned().flatten() {
-            Some(v) => ResponseTemplate::new(200).set_body_json(reply(&v)),
-            None => ResponseTemplate::new(400).set_body_json(
-                json!({"type": "error", "error": {"type": "invalid_request_error", "message": "nope"}}),
-            ),
-        }
-    }
-}
-
-type Seen = Arc<Mutex<Vec<(&'static str, Value)>>>;
-
-async fn mount_sonnet(
-    fx: &Fx,
-    p0: Option<Value>,
-    p2: Option<Value>,
-    p3: Option<Value>,
-    bump_on_p3: Option<i64>,
-) -> Seen {
-    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let answers = HashMap::from([("P0", p0), ("P2", p2), ("P3", p3)]);
+async fn mount_anthropic(fx: &Fx) -> Arc<AtomicUsize> {
+    let seen = Arc::new(AtomicUsize::new(0));
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
-        .respond_with(Sonnet {
-            answers,
-            seen: seen.clone(),
-            clock: fx.clock.clone(),
-            bump_on_p3,
-        })
+        .respond_with(Anthropic { seen: seen.clone() })
         .mount(&fx.srv)
         .await;
     seen
-}
-
-fn kinds(seen: &Seen) -> Vec<&'static str> {
-    seen.lock().unwrap().iter().map(|(k, _)| *k).collect()
 }
 
 fn iso(ts: i64) -> String {
@@ -247,7 +168,8 @@ fn iso(ts: i64) -> String {
 
 fn market(ticker: &str, bid: f64, ask: f64) -> Value {
     json!({
-        "ticker": ticker, "event_ticker": "EV", "title": format!("Will the Fed cut ({ticker})?"),
+        "ticker": ticker, "event_ticker": "EV", "series_ticker": "KXEV",
+        "title": format!("Will the Fed cut ({ticker})?"),
         "yes_sub_title": "Dec 2026", "rules_primary": "Resolves Yes if the target rate is lowered.",
         "close_time": iso(NOW + 2 * 86_400), "status": "active", "result": "",
         "yes_bid_dollars": format!("{:.4}", bid / 100.0), "yes_ask_dollars": format!("{:.4}", ask / 100.0),
@@ -256,14 +178,14 @@ fn market(ticker: &str, bid: f64, ask: f64) -> Value {
     })
 }
 
-/// `GET /markets?tickers=...` with M-1 at `bid`/`ask` (M-1 left out when `None`).
+/// `GET /markets?tickers=...` with M-1 at `bid`/`ask` (M-1 left out when `None`) and M-2 at 44/46.
 async fn mount_markets(fx: &Fx, m1: Option<(f64, f64)>) {
-    mount_markets_with(fx, m1, (44.0, 46.0), None).await;
+    mount_markets_times(fx, m1, None).await;
 }
 
-/// [`mount_markets`] with M-2 at `m2` (bid, ask), answered at most `times` times when given.
-async fn mount_markets_with(fx: &Fx, m1: Option<(f64, f64)>, m2: (f64, f64), times: Option<u64>) {
-    let mut markets = vec![market("M-2", m2.0, m2.1)];
+/// [`mount_markets`], answered at most `times` times when given.
+async fn mount_markets_times(fx: &Fx, m1: Option<(f64, f64)>, times: Option<u64>) {
+    let mut markets = vec![market("M-2", 44.0, 46.0)];
     if let Some((bid, ask)) = m1 {
         markets.insert(0, market("M-1", bid, ask));
     }
@@ -279,19 +201,19 @@ async fn mount_markets_with(fx: &Fx, m1: Option<(f64, f64)>, m2: (f64, f64), tim
 }
 
 /// The paper ledger's market and book reads; `expect` is how many book reads the test expects. The book's
-/// YES asks: 10 at 60 c, 20 at 62 c.
+/// YES asks: 10 at 56 c, 20 at 58 c (NO bids 44 and 42).
 async fn mount_paper(fx: &Fx, expect: u64) {
     Mock::given(method("GET"))
         .and(path("/markets/M-1"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"market": market("M-1", 60.0, 64.0)})),
+            ResponseTemplate::new(200).set_body_json(json!({"market": market("M-1", 54.0, 58.0)})),
         )
         .mount(&fx.srv)
         .await;
     Mock::given(method("GET"))
         .and(path("/markets/M-1/orderbook"))
         .respond_with(ResponseTemplate::new(200).set_body_json(
-            json!({"orderbook_fp": {"yes_dollars": [], "no_dollars": [["0.3800", "20.00"], ["0.4000", "10.00"]]}}),
+            json!({"orderbook_fp": {"yes_dollars": [], "no_dollars": [["0.4200", "20.00"], ["0.4400", "10.00"]]}}),
         ))
         .expect(expect)
         .named("order book")
@@ -346,6 +268,17 @@ fn d(policy: &str, decision: &str, reason: &str) -> (String, String, String) {
     (policy.into(), decision.into(), reason.into())
 }
 
+fn detail_of(conn: &Connection, policy: &str) -> Value {
+    let raw: String = conn
+        .query_row(
+            "SELECT detail_json FROM policy_decisions WHERE candidate_id = ?1 AND policy = ?2",
+            params![CAND, policy],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
 /// `(from, to, reason)` of every `candidate_state` event, in order.
 fn transitions(conn: &Connection) -> Vec<(String, String, String)> {
     conn.prepare("SELECT payload FROM events WHERE kind = 'candidate_state' AND candidate_id = ?1 ORDER BY id")
@@ -367,101 +300,112 @@ fn t(from: &str, to: &str, reason: &str) -> (String, String, String) {
     (from.into(), to.into(), reason.into())
 }
 
+/// `(id, ts, decision, reason, trade_id)` of a policy's row.
+type RowKey = (i64, i64, String, String, Option<i64>);
+
+fn row_of(conn: &Connection, policy: &str) -> RowKey {
+    conn.query_row(
+        "SELECT id, ts, decision, reason, trade_id FROM policy_decisions WHERE policy = ?1",
+        [policy],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
+    .unwrap()
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn four_policies_decide_and_only_two_buy() {
+async fn three_policies_decide_and_q0_buys_on_r5() {
     let fx = fx().await;
-    mount_markets(&fx, Some((60.0, 64.0))).await;
-    mount_paper(&fx, 2).await;
+    // YES mid 56: inside the 25..60 side-price band, two days to close, tag news, print 50.
+    mount_markets(&fx, Some((54.0, 58.0))).await;
+    mount_paper(&fx, 1).await;
     mount_rss(&fx).await;
-    let seen = mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2("buy", 0.80)),
-        Some(v2("buy", 0.60)),
-        None,
-    )
-    .await;
+    let seen = mount_anthropic(&fx).await;
 
     assert_eq!(run(&fx).await, FinalStatus::Decided);
     assert_eq!(
         decisions(&fx.conn),
         vec![
-            d("P0", "no_buy", "sonnet_no_buy"),
-            d("P1", "buy", "ok"),
-            d("P2", "buy", "ok"),
-            d("P3", "no_buy", "probability"),
+            d("Q0", "buy", "ok"),
+            d("Q1", "no_buy", "no_decision"),
+            d("Q2", "no_buy", "no_decision"),
         ]
     );
-    assert_eq!(kinds(&seen), vec!["P0", "P2", "P3"]);
-    // P1 needs no review and decides first (policy::RUN_ORDER = P1, P0, P2, P3).
-    let (p1, p0) = (row_of(&fx.conn, "P1"), row_of(&fx.conn, "P0"));
-    assert!(p1.1 <= p0.1, "P1 ts {} after P0 ts {}", p1.1, p0.1);
-    assert!(p1.0 < p0.0, "P1's row is written before P0's");
-    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=2".into())));
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "the scaffold makes no model call"
+    );
+    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=1".into())));
     assert_eq!(
         transitions(&fx.conn),
         vec![
             t("queued", "investigating", "start"),
-            t("investigating", "decided", "buys=2")
+            t("investigating", "decided", "buys=1")
         ]
     );
 
-    // P1 and P2 each hold their own fixed-risk limit trade: side mid 62, limit 65, floor(1500 / 62) = 24.
-    let trades: Vec<(String, i64, i64)> = fx
+    // Q0's taker shadow fill: side mid 56, taker limit 59, floor(1500 / 56) = 26 contracts: 10 at 56 + 16 at 58.
+    let trades: Vec<(String, i64, i64, String)> = fx
         .conn
-        .prepare("SELECT policy, contracts, cost_c FROM paper_trades ORDER BY policy")
+        .prepare("SELECT policy, contracts, cost_c, fill_kind FROM paper_trades ORDER BY policy")
         .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .unwrap()
         .map(Result::unwrap)
         .collect();
     assert_eq!(
         trades,
-        vec![
-            ("P1".into(), 24, 10 * 60 + 14 * 62),
-            ("P2".into(), 24, 10 * 60 + 14 * 62)
-        ]
+        vec![("Q0".into(), 26, 10 * 56 + 16 * 58, "taker".into())]
     );
-    let (mid, limit, size, prefilter_ok, has_trade, has_review): (f64, i64, i64, bool, bool, bool) = fx
-        .conn
-        .query_row(
-            "SELECT side_mid_c, limit_c, size, prefilter_ok, trade_id IS NOT NULL, review_id IS NOT NULL
-             FROM policy_decisions WHERE policy = 'P2'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-        )
-        .unwrap();
+    let (mid, limit, size, prefilter_ok, has_trade, sampled): (f64, i64, i64, bool, bool, bool) =
+        fx.conn
+            .query_row(
+                "SELECT side_mid_c, limit_c, size, prefilter_ok, trade_id IS NOT NULL, sampled
+             FROM policy_decisions WHERE policy = 'Q0'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+    // The row's limit is the maker limit (mid + 2); the taker limit is in the detail.
     assert_eq!(
-        (mid, limit, size, prefilter_ok, has_trade, has_review),
-        (62.0, 65, 24, true, true, true)
+        (mid, limit, size, prefilter_ok, has_trade, sampled),
+        (56.0, 58, 26, true, true, false)
     );
-    // P0's review is linked to its row; P1 has none.
-    assert_eq!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(*) FROM policy_decisions p JOIN sonnet_reviews s ON s.id = p.review_id
-             WHERE p.policy = 'P0' AND s.kind = 'bars_v1'"
-        ),
-        1
-    );
-    assert_eq!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(*) FROM policy_decisions WHERE policy = 'P1' AND review_id IS NULL"
-        ),
-        1
-    );
+    let q0 = detail_of(&fx.conn, "Q0");
+    assert_eq!(q0["limit_taker_c"], 59, "{q0}");
+    assert_eq!(q0["fill"], "taker", "{q0}");
+    for p in ["Q1", "Q2"] {
+        let (ok, llm_id): (bool, Option<i64>) = fx
+            .conn
+            .query_row(
+                "SELECT prefilter_ok, llm_decision_id FROM policy_decisions WHERE policy = ?1",
+                [p],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((ok, llm_id), (true, None), "{p}");
+        assert_eq!(detail_of(&fx.conn, p)["scaffold"], true, "{p}");
+    }
     // One event per decision, and one Bing request recorded but not read.
     assert_eq!(
         count(
             &fx.conn,
             "SELECT COUNT(*) FROM events WHERE kind = 'policy_decision'"
         ),
-        4
+        3
     );
     assert_eq!(
         count(
@@ -473,17 +417,49 @@ async fn four_policies_decide_and_only_two_buy() {
 }
 
 #[tokio::test]
+async fn r5_failure_is_recorded_on_every_policy() {
+    let fx = fx().await;
+    // YES mid 70: outside the 25..60 side-price band.
+    mount_markets(&fx, Some((69.0, 71.0))).await;
+    mount_paper(&fx, 0).await;
+    mount_rss(&fx).await;
+    let seen = mount_anthropic(&fx).await;
+
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    assert_eq!(
+        decisions(&fx.conn),
+        vec![
+            d("Q0", "no_buy", "prefilter:side_price"),
+            d("Q1", "no_buy", "prefilter:side_price"),
+            d("Q2", "no_buy", "prefilter:side_price"),
+        ]
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+    let (ok, why, mid): (bool, String, f64) = fx
+        .conn
+        .query_row(
+            "SELECT prefilter_ok, prefilter_reason, side_mid_c FROM policy_decisions WHERE policy = 'Q0'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((ok, why.as_str(), mid), (false, "side_price", 70.0));
+    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=0".into())));
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
+}
+
+#[tokio::test]
 async fn a_refused_fill_stores_the_book_detail_on_its_policy_row() {
     let fx = fx().await;
-    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_markets(&fx, Some((54.0, 58.0))).await;
     Mock::given(method("GET"))
         .and(path("/markets/M-1"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"market": market("M-1", 60.0, 64.0)})),
+            ResponseTemplate::new(200).set_body_json(json!({"market": market("M-1", 54.0, 58.0)})),
         )
         .mount(&fx.srv)
         .await;
-    // The only YES ask is 70 c (a 30 c NO bid), above the 65 c limit.
+    // The only YES ask is 70 c (a 30 c NO bid), above the 59 c taker limit.
     Mock::given(method("GET"))
         .and(path("/markets/M-1/orderbook"))
         .respond_with(ResponseTemplate::new(200).set_body_json(
@@ -492,101 +468,24 @@ async fn a_refused_fill_stores_the_book_detail_on_its_policy_row() {
         .mount(&fx.srv)
         .await;
     mount_rss(&fx).await;
-    mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2("buy", 0.80)),
-        Some(v2("buy", 0.60)),
-        None,
-    )
-    .await;
+    mount_anthropic(&fx).await;
 
     assert_eq!(run(&fx).await, FinalStatus::Decided);
-    let detail: String = fx
-        .conn
-        .query_row(
-            "SELECT detail_json FROM policy_decisions WHERE policy = 'P1' AND reason = 'paper_no_liquidity'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let detail: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(
+        decisions(&fx.conn)[0],
+        d("Q0", "no_buy", "paper_no_liquidity")
+    );
+    let detail = detail_of(&fx.conn, "Q0");
     assert_eq!(detail["best_ask_c"], 70, "{detail}");
     assert_eq!(detail["depth_at_or_under_limit"], 0, "{detail}");
     assert_eq!(detail["top_levels"], json!([[70, 20]]), "{detail}");
     assert!(
-        detail["fill"] == "limit" && detail["max_open_per_event"] == 2,
+        detail["fill"] == "taker"
+            && detail["max_open_per_event"] == 2
+            && detail["limit_taker_c"] == 59,
         "the row keeps what it stored before: {detail}"
     );
-}
-
-#[tokio::test]
-async fn prefilter_failure_skips_p2_p3_reviews() {
-    let fx = fx().await;
-    // YES mid 90: outside the 45..85 side-price band.
-    mount_markets(&fx, Some((89.0, 91.0))).await;
-    mount_paper(&fx, 0).await;
-    mount_rss(&fx).await;
-    let seen = mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2("buy", 0.99)),
-        Some(v2("buy", 0.99)),
-        None,
-    )
-    .await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Decided);
-    assert_eq!(
-        decisions(&fx.conn),
-        vec![
-            d("P0", "no_buy", "sonnet_no_buy"),
-            d("P1", "no_buy", "prefilter:side_price"),
-            d("P2", "no_buy", "prefilter:side_price"),
-            d("P3", "no_buy", "prefilter:side_price"),
-        ]
-    );
-    assert_eq!(kinds(&seen), vec!["P0"], "only P0's review is paid for");
-    // The prefilter result is stored for P0 too.
-    let (ok, why): (bool, String) = fx
-        .conn
-        .query_row(
-            "SELECT prefilter_ok, prefilter_reason FROM policy_decisions WHERE policy = 'P0'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!((ok, why.as_str()), (false, "side_price"));
     assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=0".into())));
-}
-
-#[tokio::test]
-async fn search_pressure_marks_p3_cap_skipped() {
-    let fx = fx().await;
-    mount_markets(&fx, Some((60.0, 64.0))).await;
-    mount_paper(&fx, 1).await;
-    mount_rss(&fx).await;
-    let seen = mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2("no_buy", 0.50)),
-        Some(v2("buy", 0.99)),
-        None,
-    )
-    .await;
-
-    assert_eq!(run_with(&fx, false).await, FinalStatus::Decided);
-    assert_eq!(
-        decisions(&fx.conn),
-        vec![
-            d("P0", "no_buy", "sonnet_no_buy"),
-            d("P1", "buy", "ok"),
-            d("P2", "no_buy", "sonnet_no_buy"),
-            d("P3", "no_buy", "cap_skipped:search_pressure"),
-        ]
-    );
-    assert_eq!(kinds(&seen), vec!["P0", "P2"], "no search request");
-    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=1".into())));
 }
 
 #[tokio::test]
@@ -601,150 +500,52 @@ async fn missing_market_records_market_unavailable_for_all() {
         .await;
     mount_paper(&fx, 0).await;
     mount_rss(&fx).await;
-    let seen = mount_sonnet(&fx, None, None, None, None).await;
+    let seen = mount_anthropic(&fx).await;
 
     assert_eq!(run(&fx).await, FinalStatus::Decided);
     assert_eq!(
         decisions(&fx.conn),
         vec![
-            d("P0", "no_buy", "market_unavailable"),
-            d("P1", "no_buy", "market_unavailable"),
-            d("P2", "no_buy", "market_unavailable"),
-            d("P3", "no_buy", "market_unavailable"),
+            d("Q0", "no_buy", "market_unavailable"),
+            d("Q1", "no_buy", "market_unavailable"),
+            d("Q2", "no_buy", "market_unavailable"),
         ]
     );
-    assert!(kinds(&seen).is_empty());
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
     assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=0".into())));
     assert_eq!(
         count(
             &fx.conn,
             "SELECT COUNT(*) FROM events WHERE kind = 'policy_decision'"
         ),
-        4
+        3
     );
 }
 
 #[tokio::test]
-async fn stale_is_per_policy() {
+async fn stale_past_the_deadline_is_per_policy_row() {
     let fx = fx().await;
-    mount_markets(&fx, Some((60.0, 64.0))).await;
-    mount_paper(&fx, 1).await;
+    mount_markets(&fx, Some((54.0, 58.0))).await;
+    mount_paper(&fx, 0).await;
     mount_rss(&fx).await;
-    // P3's search review returns 21 minutes after the candidate was created.
-    let seen = mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2("no_buy", 0.50)),
-        Some(v2("buy", 0.99)),
-        Some(CREATED + 21 * 60),
-    )
-    .await;
+    mount_anthropic(&fx).await;
+    // The investigation starts 21 minutes after the candidate was created.
+    fx.clock
+        .store(CREATED + MAX_ELAPSED_S + 60, Ordering::SeqCst);
 
     assert_eq!(run(&fx).await, FinalStatus::Decided);
     assert_eq!(
         decisions(&fx.conn),
         vec![
-            d("P0", "no_buy", "sonnet_no_buy"),
-            d("P1", "buy", "ok"),
-            d("P2", "no_buy", "sonnet_no_buy"),
-            d("P3", "no_buy", "stale"),
+            d("Q0", "no_buy", "stale"),
+            d("Q1", "no_buy", "stale"),
+            d("Q2", "no_buy", "stale"),
         ]
     );
-    assert_eq!(kinds(&seen), vec!["P0", "P2", "P3"]);
-    let detail: Value = serde_json::from_str(
-        &fx.conn
-            .query_row(
-                "SELECT detail_json FROM policy_decisions WHERE policy = 'P3'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .unwrap(),
-    )
-    .unwrap();
+    let detail = detail_of(&fx.conn, "Q0");
     assert_eq!(detail["stale"], "elapsed_20min", "{detail}");
-    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=1".into())));
-}
-
-#[tokio::test]
-async fn p0_uses_run_1_prompt_and_medium_effort() {
-    let fx = fx().await;
-    mount_markets(&fx, Some((60.0, 64.0))).await;
-    mount_paper(&fx, 2).await;
-    mount_rss(&fx).await;
-    let seen = mount_sonnet(
-        &fx,
-        Some(v1("buy", Some("M-1"))),
-        Some(v2("no_buy", 0.50)),
-        Some(v2("no_buy", 0.50)),
-        None,
-    )
-    .await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Decided);
-    let p0: Vec<Value> = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(k, _)| *k == "P0")
-        .map(|(_, b)| b.clone())
-        .collect();
-    assert_eq!(p0.len(), 1);
-    let body = &p0[0];
-    assert_eq!(body["system"], SYSTEM_PROMPT_V1);
-    assert_eq!(body["output_config"]["effort"], "medium");
-    assert_eq!(body["model"], "claude-sonnet-5-5");
-    assert!(body.get("tools").is_none());
-    // The run-1 coverage block says the one Bing request succeeded and nothing was kept or dropped.
-    let user = body["messages"][0]["content"].as_str().unwrap();
-    for part in [
-        "\"rss_ok\": 1",
-        "\"rss_failed\": 0",
-        "\"articles_kept\": 0",
-        "\"fallback_used\": false",
-    ] {
-        assert!(user.contains(part), "{part} in {user}");
-    }
-    // P0's buy is the run-1 book walk: up to 25 contracts at no more than 92 c.
-    let (contracts, decision): (i64, String) = fx
-        .conn
-        .query_row(
-            "SELECT t.contracts, p.decision FROM policy_decisions p JOIN paper_trades t ON t.id = p.trade_id
-             WHERE p.policy = 'P0'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!((contracts, decision.as_str()), (25, "buy"));
-}
-
-#[tokio::test]
-async fn review_error_is_per_policy() {
-    let fx = fx().await;
-    mount_markets(&fx, Some((60.0, 64.0))).await;
-    mount_paper(&fx, 1).await;
-    mount_rss(&fx).await;
-    // P2's review fails with a 400; the others are unaffected and the candidate is not retried.
-    let seen = mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        None,
-        Some(v2("no_buy", 0.50)),
-        None,
-    )
-    .await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Decided);
-    assert_eq!(
-        decisions(&fx.conn),
-        vec![
-            d("P0", "no_buy", "sonnet_no_buy"),
-            d("P1", "buy", "ok"),
-            d("P2", "no_buy", "review_error"),
-            d("P3", "no_buy", "sonnet_no_buy"),
-        ]
-    );
-    assert_eq!(kinds(&seen), vec!["P0", "P2", "P3"]);
-    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=1".into())));
+    assert_eq!(detail["elapsed_s"], MAX_ELAPSED_S + 60, "{detail}");
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
 }
 
 #[tokio::test]
@@ -789,11 +590,11 @@ async fn recover_on_boot_writes_policy_rows() {
             [],
         )
         .unwrap();
-    // P0 had already decided before the restart: its row stays as it is.
+    // Q0 had already decided before the restart: its row stays as it is.
     fx.conn
         .execute(
             "INSERT INTO policy_decisions (candidate_id, policy, ts, decision, reason)
-             VALUES (1, 'P0', ?1, 'no_buy', 'hold')",
+             VALUES (1, 'Q0', ?1, 'no_buy', 'hold')",
             [NOW],
         )
         .unwrap();
@@ -811,7 +612,7 @@ async fn recover_on_boot_writes_policy_rows() {
         .map(|r| r.unwrap())
         .collect();
     let policies: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-    assert_eq!(policies, ["P0", "P1", "P2", "P3"], "one row per policy");
+    assert_eq!(policies, ["Q0", "Q1", "Q2"], "one row per policy");
     assert_eq!(rows[0].2, "hold", "the earlier decision is untouched");
     for row in &rows[1..] {
         assert_eq!((row.1.as_str(), row.2.as_str()), ("no_buy", "error"));
@@ -823,11 +624,11 @@ async fn recover_on_boot_writes_policy_rows() {
             &fx.conn,
             "SELECT COUNT(*) FROM events WHERE kind = 'policy_decision'"
         ),
-        3
+        2
     );
     assert_eq!(status(&fx.conn), ("failed".into(), Some("restart".into())));
     assert_eq!(recover_on_boot(&fx.conn, &fx.log).unwrap(), 0);
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM policy_decisions"), 4);
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM policy_decisions"), 3);
 }
 
 #[tokio::test]
@@ -884,78 +685,18 @@ async fn transient_error_requeues_with_backoff_then_fails() {
     assert_eq!(
         decisions(&fx.conn),
         vec![
-            d("P0", "no_buy", "error"),
-            d("P1", "no_buy", "error"),
-            d("P2", "no_buy", "error"),
-            d("P3", "no_buy", "error"),
+            d("Q0", "no_buy", "error"),
+            d("Q1", "no_buy", "error"),
+            d("Q2", "no_buy", "error"),
         ]
     );
-}
-
-#[tokio::test]
-async fn non_best_ticker_is_refiltered_before_buy() {
-    let fx = fx().await;
-    // The best member passes the prefilter (side mid 62); M-2's side mid is 90.
-    mount_markets_with(&fx, Some((60.0, 64.0)), (89.0, 91.0), None).await;
-    mount_paper(&fx, 1).await;
-    mount_rss(&fx).await;
-    let seen = mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2_on("buy", 0.99, Some("M-2"))),
-        Some(v2_on("buy", 0.99, Some("M-2"))),
-        None,
-    )
-    .await;
-
-    assert_eq!(run(&fx).await, FinalStatus::Decided);
-    assert_eq!(
-        decisions(&fx.conn),
-        vec![
-            d("P0", "no_buy", "sonnet_no_buy"),
-            d("P1", "buy", "ok"),
-            d("P2", "no_buy", "prefilter:side_price"),
-            d("P3", "no_buy", "prefilter:side_price"),
-        ]
-    );
-    assert_eq!(kinds(&seen), vec!["P0", "P2", "P3"]);
-    let (ticker, ok, mid, detail): (String, bool, f64, String) = fx
-        .conn
-        .query_row(
-            "SELECT ticker, prefilter_ok, side_mid_c, detail_json FROM policy_decisions WHERE policy = 'P2'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .unwrap();
-    let detail: Value = serde_json::from_str(&detail).unwrap();
-    assert_eq!((ticker.as_str(), ok, mid), ("M-2", false, 90.0));
-    assert_eq!(detail["best_member_passed"], true, "{detail}");
-    assert_eq!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(*) FROM paper_trades WHERE policy IN ('P2', 'P3')"
-        ),
-        0
-    );
-}
-
-/// `(id, ts, decision, reason, trade_id)` of a policy's row.
-type RowKey = (i64, i64, String, String, Option<i64>);
-
-fn row_of(conn: &Connection, policy: &str) -> RowKey {
-    conn.query_row(
-        "SELECT id, ts, decision, reason, trade_id FROM policy_decisions WHERE policy = ?1",
-        [policy],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )
-    .unwrap()
 }
 
 #[tokio::test]
 async fn retry_resumes_without_duplicate_rows_or_trades() {
     let fx = fx().await;
-    // /markets reads: the start (P1's snapshot), P0, after P0's review, P2; the fifth (after P2's review) fails.
-    mount_markets_with(&fx, Some((60.0, 64.0)), (44.0, 46.0), Some(4)).await;
+    // /markets reads: the start (Q0's snapshot) and Q1's; the third (Q2's) fails.
+    mount_markets_times(&fx, Some((54.0, 58.0)), Some(2)).await;
     Mock::given(method("GET"))
         .and(path("/markets"))
         .respond_with(ResponseTemplate::new(503))
@@ -963,57 +704,35 @@ async fn retry_resumes_without_duplicate_rows_or_trades() {
         .await;
     mount_paper(&fx, 1).await;
     mount_rss(&fx).await;
-    mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2("buy", 0.80)),
-        Some(v2("no_buy", 0.50)),
-        None,
-    )
-    .await;
+    mount_anthropic(&fx).await;
 
     assert_eq!(run(&fx).await, FinalStatus::Requeued);
     assert_eq!(
         decisions(&fx.conn),
-        vec![d("P0", "no_buy", "sonnet_no_buy"), d("P1", "buy", "ok")]
+        vec![d("Q0", "buy", "ok"), d("Q1", "no_buy", "no_decision")]
     );
-    let (p0, p1) = (row_of(&fx.conn, "P0"), row_of(&fx.conn, "P1"));
+    let (q0, q1) = (row_of(&fx.conn, "Q0"), row_of(&fx.conn, "Q1"));
 
-    // Kalshi is back; the retry decides P2 and P3 only.
+    // Kalshi is back; the retry decides Q2 only.
     fx.srv.reset().await;
     fx.clock.store(NOW + 60, Ordering::SeqCst);
-    mount_markets(&fx, Some((60.0, 64.0))).await;
-    mount_paper(&fx, 1).await;
+    mount_markets(&fx, Some((54.0, 58.0))).await;
+    mount_paper(&fx, 0).await;
     mount_rss(&fx).await;
-    let seen = mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2("buy", 0.80)),
-        Some(v2("no_buy", 0.50)),
-        None,
-    )
-    .await;
+    let seen = mount_anthropic(&fx).await;
     assert_eq!(run(&fx).await, FinalStatus::Decided);
-    assert_eq!(kinds(&seen), vec!["P2", "P3"], "P0 is not reviewed again");
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
     assert_eq!(
         decisions(&fx.conn),
         vec![
-            d("P0", "no_buy", "sonnet_no_buy"),
-            d("P1", "buy", "ok"),
-            d("P2", "buy", "ok"),
-            d("P3", "no_buy", "sonnet_no_buy"),
+            d("Q0", "buy", "ok"),
+            d("Q1", "no_buy", "no_decision"),
+            d("Q2", "no_buy", "no_decision"),
         ]
     );
-    assert_eq!(row_of(&fx.conn, "P0"), p0, "P0's row is not rewritten");
-    assert_eq!(row_of(&fx.conn, "P1"), p1, "P1's row is not rewritten");
-    assert_eq!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(*) FROM paper_trades WHERE policy = 'P1'"
-        ),
-        1
-    );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 2);
+    assert_eq!(row_of(&fx.conn, "Q0"), q0, "Q0's row is not rewritten");
+    assert_eq!(row_of(&fx.conn, "Q1"), q1, "Q1's row is not rewritten");
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 1);
     assert_eq!(
         count(
             &fx.conn,
@@ -1022,89 +741,42 @@ async fn retry_resumes_without_duplicate_rows_or_trades() {
         1,
         "the Bing request is not repeated"
     );
-    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=2".into())));
+    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=1".into())));
 }
 
 #[tokio::test]
 async fn existing_trade_is_not_filled_again() {
     let fx = fx().await;
-    mount_markets(&fx, Some((60.0, 64.0))).await;
-    mount_paper(&fx, 2).await;
+    mount_markets(&fx, Some((54.0, 58.0))).await;
+    mount_paper(&fx, 1).await;
     mount_rss(&fx).await;
-    mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2("buy", 0.80)),
-        Some(v2("no_buy", 0.50)),
-        None,
-    )
-    .await;
+    mount_anthropic(&fx).await;
     assert_eq!(run(&fx).await, FinalStatus::Decided);
-    let trade = row_of(&fx.conn, "P1").4;
+    let trade = row_of(&fx.conn, "Q0").4;
     assert!(trade.is_some());
 
-    // An attempt that opened P1's trade but lost its row before recording it: the retry must not buy again.
+    // An attempt that opened Q0's trade but lost its row before recording it: the retry must not buy again.
     fx.conn
         .execute_batch(
-            "DELETE FROM policy_decisions WHERE policy = 'P1';
+            "DELETE FROM policy_decisions WHERE policy = 'Q0';
              UPDATE candidates SET status = 'queued' WHERE id = 1;",
         )
         .unwrap();
     fx.srv.reset().await;
-    mount_markets(&fx, Some((60.0, 64.0))).await;
+    mount_markets(&fx, Some((54.0, 58.0))).await;
     mount_paper(&fx, 0).await;
-    let seen = mount_sonnet(&fx, None, None, None, None).await;
+    mount_anthropic(&fx).await;
     assert_eq!(run(&fx).await, FinalStatus::Decided);
-    assert!(kinds(&seen).is_empty());
-    let p1 = row_of(&fx.conn, "P1");
-    assert_eq!((p1.2.as_str(), p1.4), ("buy", trade));
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 2);
-}
-
-#[tokio::test]
-async fn review_past_the_deadline_is_stale_not_retried() {
-    let fx = fx().await;
-    mount_markets(&fx, Some((60.0, 64.0))).await;
-    mount_paper(&fx, 2).await;
-    mount_rss(&fx).await;
-    // P3's answer is not JSON, and the injected clock passes the candidate's deadline (created_ts + 20 min) while
-    // it is served: the bad-JSON retry would start after the deadline, so it is not sent.
-    let seen = mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2("buy", 0.80)),
-        Some(json!("searching, no answer")),
-        Some(CREATED + MAX_ELAPSED_S + 1),
-    )
-    .await;
-    assert_eq!(run(&fx).await, FinalStatus::Decided);
-    assert_eq!(kinds(&seen), vec!["P0", "P2", "P3"], "one P3 request only");
-    assert_eq!(
-        decisions(&fx.conn),
-        vec![
-            d("P0", "no_buy", "sonnet_no_buy"),
-            d("P1", "buy", "ok"),
-            d("P2", "buy", "ok"),
-            d("P3", "no_buy", "stale"),
-        ]
-    );
-    let detail: String = fx
-        .conn
-        .query_row(
-            "SELECT detail_json FROM policy_decisions WHERE policy = 'P3'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let detail: Value = serde_json::from_str(&detail).unwrap();
-    assert_eq!(detail["stage"], "review_deadline", "{detail}");
+    let q0 = row_of(&fx.conn, "Q0");
+    assert_eq!((q0.2.as_str(), q0.4), ("buy", trade));
+    assert_eq!(detail_of(&fx.conn, "Q0")["reused_trade"], true);
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 1);
 }
 
 /// Spec section 10, steady state: a move that keeps scoring (the same event and direction three times over three
-/// minutes) is one candidate with three label passes, at most three Sonnet reviews (P0, P2, P3) and one decision
-/// row per policy.
+/// minutes) is one candidate with its label passes and one decision row per policy.
 #[tokio::test]
-async fn a_repeating_move_is_one_candidate_three_labels_four_decisions() {
+async fn a_repeating_move_is_one_candidate_three_labels_three_decisions() {
     use informed_pit::candidates::{on_score, Outcome};
     use informed_pit::features::OrderFlow;
     use informed_pit::kalshi::Side;
@@ -1121,7 +793,7 @@ async fn a_repeating_move_is_one_candidate_three_labels_four_decisions() {
         top_share: 0.3,
     };
     let mut ids = Vec::new();
-    for (i, to_c) in [(0i64, 60u32), (1, 61), (2, 62)] {
+    for (i, to_c) in [(0i64, 54u32), (1, 55), (2, 56)] {
         let now = CREATED + i * 60;
         let s = Score {
             total: 92.0,
@@ -1165,90 +837,20 @@ async fn a_repeating_move_is_one_candidate_three_labels_four_decisions() {
         3
     );
 
-    mount_markets(&fx, Some((60.0, 64.0))).await;
-    mount_paper(&fx, 2).await;
+    mount_markets(&fx, Some((54.0, 58.0))).await;
+    mount_paper(&fx, 1).await;
     mount_rss(&fx).await;
-    let seen = mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2("buy", 0.80)),
-        Some(v2("no_buy", 0.50)),
-        None,
-    )
-    .await;
+    let seen = mount_anthropic(&fx).await;
     assert_eq!(run(&fx).await, FinalStatus::Decided);
-    assert!(kinds(&seen).len() <= 3, "{:?}", kinds(&seen));
-    assert_eq!(
-        count(
-            &fx.conn,
-            "SELECT COUNT(*) FROM llm_calls WHERE role LIKE 'sonnet_review%'"
-        ),
-        kinds(&seen).len() as i64
-    );
-    assert_eq!(
-        count(&fx.conn, "SELECT COUNT(*) FROM sonnet_reviews"),
-        kinds(&seen).len() as i64
-    );
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM llm_calls"), 0);
     assert_eq!(
         count(
             &fx.conn,
             "SELECT COUNT(*) FROM policy_decisions WHERE candidate_id = 1"
         ),
-        4
+        3
     );
     assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM labels"), 3);
     assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM candidates"), 1);
-}
-
-#[tokio::test]
-async fn search_review_resume_within_the_deadline_is_performed() {
-    let fx = fx().await;
-    mount_markets(&fx, Some((60.0, 64.0))).await;
-    mount_paper(&fx, 2).await;
-    mount_rss(&fx).await;
-    // P3's first request pauses (server tool loop); the injected clock (NOW, 5 min after creation) is well inside
-    // the deadline, so the resume is sent and answered.
-    let mut paused = reply(&json!({}));
-    paused["stop_reason"] = json!("pause_turn");
-    paused["content"] = json!([
-        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "fed"}}
-    ]);
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .and(body_string_contains("web_search_20260209"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(paused))
-        .up_to_n_times(1)
-        .with_priority(1)
-        .mount(&fx.srv)
-        .await;
-    mount_sonnet(
-        &fx,
-        Some(v1("no_buy", None)),
-        Some(v2("buy", 0.80)),
-        Some(v2("no_buy", 0.50)),
-        None,
-    )
-    .await;
-    assert_eq!(run(&fx).await, FinalStatus::Decided);
-    let search_requests = fx
-        .srv
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|r| {
-            r.url.path() == "/v1/messages"
-                && String::from_utf8_lossy(&r.body).contains("web_search_20260209")
-        })
-        .count();
-    assert_eq!(search_requests, 2, "first request and its resume");
-    assert_eq!(
-        decisions(&fx.conn),
-        vec![
-            d("P0", "no_buy", "sonnet_no_buy"),
-            d("P1", "buy", "ok"),
-            d("P2", "buy", "ok"),
-            d("P3", "no_buy", "sonnet_no_buy"),
-        ]
-    );
 }

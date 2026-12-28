@@ -20,8 +20,13 @@ pub(crate) struct Row {
     pub side_mid_c: Option<f64>,
     pub limit_c: Option<u32>,
     pub size: Option<i64>,
-    pub review_id: Option<i64>,
+    /// The `decisions_llm` row the policy decided on (Q1/Q2).
+    pub llm_decision_id: Option<i64>,
     pub trade_id: Option<i64>,
+    /// The model's probability (Q1/Q2), when the reply carried one.
+    pub probability: Option<f64>,
+    /// A failed-R5 candidate in the shadow sample (`PIT_SAMPLE_NON_R5`).
+    pub sampled: bool,
     pub detail: Value,
 }
 
@@ -36,8 +41,10 @@ impl Row {
             side_mid_c: None,
             limit_c: None,
             size: None,
-            review_id: None,
+            llm_decision_id: None,
             trade_id: None,
+            probability: None,
+            sampled: false,
             detail: json!({}),
         }
     }
@@ -103,13 +110,15 @@ pub(crate) fn insert(
         "policy": row.policy.as_str(), "decision": decision, "reason": row.reason,
         "prefilter_ok": prefilter_ok, "prefilter_reason": prefilter_reason, "ticker": row.ticker,
         "side_mid_c": row.side_mid_c, "limit_c": row.limit_c, "size": row.size,
-        "review_id": row.review_id, "trade_id": row.trade_id, "detail": row.detail,
+        "llm_decision_id": row.llm_decision_id, "trade_id": row.trade_id,
+        "probability": row.probability, "sampled": row.sampled, "detail": row.detail,
     });
     {
         tx.execute(
             "INSERT INTO policy_decisions (candidate_id, policy, ts, prefilter_ok, prefilter_reason, decision,
-                 reason, side, ticker, side_mid_c, limit_c, size, review_id, trade_id, detail_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 reason, side, ticker, side_mid_c, limit_c, size, llm_decision_id, trade_id, probability,
+                 sampled, detail_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 candidate_id,
                 row.policy.as_str(),
@@ -123,8 +132,10 @@ pub(crate) fn insert(
                 row.side_mid_c,
                 row.limit_c,
                 row.size,
-                row.review_id,
+                row.llm_decision_id,
                 row.trade_id,
+                row.probability,
+                row.sampled,
                 row.detail.to_string(),
             ],
         )?;

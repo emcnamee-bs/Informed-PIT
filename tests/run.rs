@@ -66,9 +66,9 @@ fn candidate(conn: &Connection, id: i64, event: &str, status: &str, created: i64
     .unwrap();
 }
 
-/// An open P0 paper trade; returns its id.
+/// An open Q0 paper trade; returns its id.
 fn trade(conn: &Connection, candidate_id: i64, event: &str, contracts: i64, opened: i64) -> i64 {
-    trade_for(conn, "P0", candidate_id, event, contracts, opened)
+    trade_for(conn, "Q0", candidate_id, event, contracts, opened)
 }
 
 /// An open paper trade for `policy`; returns its id.
@@ -127,7 +127,7 @@ fn st(trades: &[(&str, i64, i64)]) -> Vec<SettledTrade> {
         .collect()
 }
 
-/// A `policy_decisions` row (`prefilter_ok` only matters for P1's row).
+/// A `policy_decisions` row (`prefilter_ok` only matters for Q0's row).
 fn pdec(
     conn: &Connection,
     candidate_id: i64,
@@ -149,30 +149,31 @@ fn funnel_counts() {
     let c = &f.conn;
     // Before the run: not counted anywhere in the funnel.
     candidate(c, 99, "EV0", "decided", START - DAY);
-    pdec(c, 99, "P1", START - DAY + 10, Some(1), "buy");
-    // Five decided candidates in the window: P1's prefilter passes for 3 of them, P3 buys one, P0 and P1 one each.
+    pdec(c, 99, "Q0", START - DAY + 10, Some(1), "buy");
+    // Five decided candidates in the window: Q0's prefilter (R5) passes for 3 of them, Q0 buys one (with its
+    // trade), Q1 and Q2 one each.
     for (id, ok) in [(1, 0), (2, 0), (3, 1), (4, 1), (5, 1)] {
         candidate(c, id, &format!("EV{id}"), "decided", START + 100 * id);
-        pdec(c, id, "P1", START + 100 * id + 10, Some(ok), "no_buy");
-        pdec(c, id, "P3", START + 100 * id + 20, None, "no_buy");
+        pdec(c, id, "Q0", START + 100 * id + 10, Some(ok), "no_buy");
+        pdec(c, id, "Q2", START + 100 * id + 20, None, "no_buy");
     }
     // A queued, a stale and a failed candidate.
     candidate(c, 6, "EV6", "queued", START + 600);
     candidate(c, 7, "EV7", "stale", START + 700);
     candidate(c, 8, "EV8", "failed", START + 800);
     c.execute(
-        "UPDATE policy_decisions SET decision = 'buy' WHERE candidate_id = 3 AND policy = 'P3'",
+        "UPDATE policy_decisions SET decision = 'buy' WHERE candidate_id = 3 AND policy = 'Q2'",
         [],
     )
     .unwrap();
     c.execute(
-        "UPDATE policy_decisions SET decision = 'buy' WHERE candidate_id = 4 AND policy = 'P1'",
+        "UPDATE policy_decisions SET decision = 'buy' WHERE candidate_id = 4 AND policy = 'Q0'",
         [],
     )
     .unwrap();
-    pdec(c, 1, "P0", START + 130, None, "buy");
-    trade_for(c, "P3", 3, "EV3", 25, START + 360);
-    trade_for(c, "P0", 1, "EV1", 25, START + 140);
+    pdec(c, 1, "Q1", START + 130, None, "buy");
+    trade_for(c, "Q0", 4, "EV4", 25, START + 460);
+    trade_for(c, "Q1", 1, "EV1", 25, START + 140);
 
     let s = status::build(c, &f.settings, START + 3600).unwrap();
     assert_eq!(
@@ -193,7 +194,7 @@ fn funnel_counts() {
             "stale": 1,
             "failed": 1,
             "queued": 1,
-            "bought_by_policy": {"P0": 1, "P1": 1, "P2": 0, "P3": 1},
+            "bought_by_policy": {"Q0": 1, "Q1": 1, "Q2": 1},
             "dedup_suppressed": 0
         })
     );
@@ -205,7 +206,7 @@ fn spend_counts_searches() {
     let c = &f.conn;
     let call = |ts: i64, searches: i64| {
         c.execute(
-            "INSERT INTO llm_calls (ts, role, model_requested, status, search_count) VALUES (?1, 'r', 'claude-sonnet-5-5', 'ok', ?2)",
+            "INSERT INTO llm_calls (ts, role, model_requested, status, search_count) VALUES (?1, 'r', 'claude-sonnet-5-6', 'ok', ?2)",
             params![ts, searches],
         )
         .unwrap();
@@ -278,9 +279,9 @@ fn policies_series_sums_per_policy() {
     let c = &f.conn;
     candidate(c, 1, "EV1", "decided", START + 100);
     candidate(c, 2, "EV2", "decided", START + 200);
-    let t1 = trade_for(c, "P1", 1, "EV1", 25, START + 300);
-    let t2 = trade_for(c, "P2", 2, "EV2", 10, START + 400);
-    trade_for(c, "P0", 1, "EV1", 5, START + 500); // stays open
+    let t1 = trade_for(c, "Q1", 1, "EV1", 25, START + 300);
+    let t2 = trade_for(c, "Q2", 2, "EV2", 10, START + 400);
+    trade_for(c, "Q0", 1, "EV1", 5, START + 500); // stays open
     settle(c, t1, 100, START + 3600);
     settle(c, t2, -50, START + DAY + 60);
 
@@ -289,18 +290,18 @@ fn policies_series_sums_per_policy() {
     assert_eq!(days.len(), 2);
     assert_eq!(
         days[0]["pnl_cum_c_by_policy"],
-        serde_json::json!({"P0": 0, "P1": 100, "P2": 0, "P3": 0})
+        serde_json::json!({"Q0": 0, "Q1": 100, "Q2": 0})
     );
     assert_eq!(
         days[1]["pnl_cum_c_by_policy"],
-        serde_json::json!({"P0": 0, "P1": 100, "P2": -50, "P3": 0})
+        serde_json::json!({"Q0": 0, "Q1": 100, "Q2": -50})
     );
-    // The single-policy fields are P3's (no P3 trades here).
+    // The single-policy fields are Q0's (no settled Q0 trade here).
     assert_eq!(days[1]["pnl_cum_c"], 0);
 
     let p = s["policies"].as_array().unwrap();
     let names: Vec<_> = p.iter().map(|x| x["policy"].as_str().unwrap()).collect();
-    assert_eq!(names, ["P0", "P1", "P2", "P3"]);
+    assert_eq!(names, ["Q0", "Q1", "Q2"]);
     let row = |i: usize| {
         (
             p[i]["settled"].as_i64().unwrap(),
@@ -312,10 +313,9 @@ fn policies_series_sums_per_policy() {
     assert_eq!(row(0), (0, 1, 0, 0));
     assert_eq!(row(1), (1, 0, 0, 100));
     assert_eq!(row(2), (1, 0, 0, -50));
-    assert_eq!(row(3), (0, 0, 0, 0));
     assert_eq!(p[1]["verdict"]["pnl_c"], 100);
-    assert_eq!(s["verdicts"]["P2"]["pnl_c"], -50);
-    assert_eq!(s["verdict"], s["verdicts"]["P3"]);
+    assert_eq!(s["verdicts"]["Q2"]["pnl_c"], -50);
+    assert_eq!(s["verdict"], s["verdicts"]["Q0"]);
     // Totals stay all-policy.
     assert_eq!(s["trades"]["settled"], 2);
     assert_eq!(s["trades"]["pnl_c"], 50);
@@ -327,7 +327,7 @@ fn series_net_after_costs() {
     let f = started();
     let c = &f.conn;
     candidate(c, 1, "EV1", "decided", START + 100);
-    let t = trade_for(c, "P3", 1, "EV1", 25, START + 200);
+    let t = trade_for(c, "Q0", 1, "EV1", 25, START + 200);
     settle(c, t, 500, START + 3600);
     llm_spend(c, 1.25, START + 50);
     llm_spend(c, 0.75, START + 60);
@@ -392,12 +392,12 @@ fn phase_transitions() {
     assert_eq!(run::phase(c, START + 31 * DAY).unwrap(), Phase::Finished);
     // The verdict is final only once finished.
     assert!(
-        run::load_verdict(c, Policy::P0, START + 29 * DAY)
+        run::load_verdict(c, Policy::Q0, START + 29 * DAY)
             .unwrap()
             .provisional
     );
     assert!(
-        !run::load_verdict(c, Policy::P0, START + 32 * DAY)
+        !run::load_verdict(c, Policy::Q0, START + 32 * DAY)
             .unwrap()
             .provisional
     );
@@ -565,7 +565,7 @@ fn status_has_all_keys() {
     );
     assert_eq!(
         keys(&s["today"]["bought_by_policy"]),
-        set(&["P0", "P1", "P2", "P3"])
+        set(&["Q0", "Q1", "Q2"])
     );
     assert_eq!(
         keys(&s["trades"]),
@@ -583,13 +583,13 @@ fn status_has_all_keys() {
         "provisional",
     ]);
     assert_eq!(keys(&s["verdict"]), verdict_keys);
-    assert_eq!(keys(&s["verdicts"]), set(&["P0", "P1", "P2", "P3"]));
-    for p in ["P0", "P1", "P2", "P3"] {
+    assert_eq!(keys(&s["verdicts"]), set(&["Q0", "Q1", "Q2"]));
+    for p in ["Q0", "Q1", "Q2"] {
         assert_eq!(keys(&s["verdicts"][p]), verdict_keys, "{p}");
     }
     let policies = s["policies"].as_array().unwrap();
-    assert_eq!(policies.len(), 4);
-    for (row, name) in policies.iter().zip(["P0", "P1", "P2", "P3"]) {
+    assert_eq!(policies.len(), 3);
+    for (row, name) in policies.iter().zip(["Q0", "Q1", "Q2"]) {
         assert_eq!(
             keys(row),
             set(&["policy", "settled", "open", "voids", "pnl_c", "verdict"])
@@ -646,7 +646,7 @@ fn status_has_all_keys() {
     );
     assert_eq!(
         keys(&s["series"]["days"][0]["pnl_cum_c_by_policy"]),
-        set(&["P0", "P1", "P2", "P3"])
+        set(&["Q0", "Q1", "Q2"])
     );
     assert_eq!(s["phase"], "active");
     assert_eq!(s["day"], 1);
@@ -671,10 +671,10 @@ fn search_light_warns_on_failed_tool_call() {
     let s = status::build(c, &f.settings, now).unwrap();
     assert_eq!(s["lights"]["search"], "ok");
     // One ok tool call and one api_error tool call; a failed call without a search does not count.
-    llm_row(c, now - 120, "claude-sonnet-5-5", "ok", 1);
-    llm_row(c, now - 60, "claude-sonnet-5-5", "api_error", 2);
-    llm_row(c, now - 30, "claude-sonnet-5-5", "api_error", 0);
-    llm_row(c, now - 2 * 3600, "claude-sonnet-5-5", "api_error", 1); // an hour or more ago
+    llm_row(c, now - 120, "claude-sonnet-5-6", "ok", 1);
+    llm_row(c, now - 60, "claude-sonnet-5-6", "api_error", 2);
+    llm_row(c, now - 30, "claude-sonnet-5-6", "api_error", 0);
+    llm_row(c, now - 2 * 3600, "claude-sonnet-5-6", "api_error", 1); // an hour or more ago
     let s = status::build(c, &f.settings, now).unwrap();
     assert_eq!(s["lights"]["search"], "warn");
     assert_eq!(s["lights"]["sonnet"], "warn");
@@ -685,13 +685,13 @@ fn pause_turn_is_a_success_for_the_search_and_sonnet_lights() {
     let f = fx();
     let c = &f.conn;
     let now = START;
-    llm_row(c, now - 60, "claude-sonnet-5-5", "pause_turn", 1);
+    llm_row(c, now - 60, "claude-sonnet-5-6", "pause_turn", 1);
     let s = status::build(c, &f.settings, now).unwrap();
     assert_eq!(s["lights"]["search"], "ok");
     assert_eq!(s["lights"]["sonnet"], "ok");
     // Only failures in the last hour: down.
     let g = fx();
-    llm_row(&g.conn, now - 60, "claude-sonnet-5-5", "http_error", 1);
+    llm_row(&g.conn, now - 60, "claude-sonnet-5-6", "http_error", 1);
     let s = status::build(&g.conn, &g.settings, now).unwrap();
     assert_eq!(s["lights"]["search"], "down");
 }
@@ -760,7 +760,7 @@ fn status_lights_and_hist() {
         .unwrap();
     }
     c.execute(
-        "INSERT INTO llm_calls (ts, role, model_requested, status) VALUES (?1, 'r', 'claude-sonnet-5-5', 'http_error')",
+        "INSERT INTO llm_calls (ts, role, model_requested, status) VALUES (?1, 'r', 'claude-sonnet-5-6', 'http_error')",
         [now - 60],
     )
     .unwrap();
@@ -1008,17 +1008,23 @@ fn report_has_every_section() {
         [START + 200],
     )
     .unwrap();
-    let rid = c.last_insert_rowid();
-    // Decisions inserted out of order: the report lists P0..P3.
-    for p in ["P3", "P1", "P0", "P2"] {
-        pdec(c, 7, p, START + 250, (p == "P1").then_some(1), "no_buy");
+    // Decisions inserted out of order: the report lists Q0..Q2.
+    for p in ["Q2", "Q0", "Q1"] {
+        pdec(c, 7, p, START + 250, (p == "Q0").then_some(1), "no_buy");
     }
     c.execute(
-        "UPDATE policy_decisions SET review_id = ?1 WHERE candidate_id = 7 AND policy = 'P3'",
-        [rid],
+        "INSERT INTO decisions_llm (candidate_id, policy, ts, decision, probability, reason)
+         VALUES (7, 'Q2', ?1, 'no_buy', 0.4, 'nothing found')",
+        [START + 240],
     )
     .unwrap();
-    let t = trade_for(c, "P3", 7, "EV7", 25, START + 300);
+    let did = c.last_insert_rowid();
+    c.execute(
+        "UPDATE policy_decisions SET llm_decision_id = ?1 WHERE candidate_id = 7 AND policy = 'Q2'",
+        [did],
+    )
+    .unwrap();
+    let t = trade_for(c, "Q0", 7, "EV7", 25, START + 300);
     settle(c, t, 1000, START + DAY);
     for (n, status, explained) in [(1, "ok", 0), (2, "ok", 1), (3, "pending", -1)] {
         c.execute(
@@ -1030,7 +1036,7 @@ fn report_has_every_section() {
     }
     c.execute(
         "INSERT INTO llm_calls (ts, role, model_requested, status, candidate_id, search_count, resume_index)
-         VALUES (?1, 'search_review', 'claude-sonnet-5-5', 'pause_turn', 7, 1, 0)",
+         VALUES (?1, 'search_review', 'claude-sonnet-5-6', 'pause_turn', 7, 1, 0)",
         [START + 210],
     )
     .unwrap();
@@ -1042,9 +1048,10 @@ fn report_has_every_section() {
 
     let pd = trail["policy_decisions"].as_array().unwrap();
     let order: Vec<_> = pd.iter().map(|r| r["policy"].as_str().unwrap()).collect();
-    assert_eq!(order, ["P0", "P1", "P2", "P3"]);
-    assert_eq!(pd[1]["prefilter_ok"], 1);
-    assert_eq!(pd[3]["review_id"], rid);
+    assert_eq!(order, ["Q0", "Q1", "Q2"]);
+    assert_eq!(pd[0]["prefilter_ok"], 1);
+    assert_eq!(pd[2]["llm_decision_id"], did);
+    assert!(pd[0].get("review_id").is_none());
     assert!(pd[0].as_object().unwrap().contains_key("detail_json"));
 
     let reviews = trail["reviews"].as_array().unwrap();
@@ -1147,10 +1154,10 @@ fn paper_buys_bounded_by_run_window() {
     let f = started();
     let c = &f.conn;
     candidate(c, 1, "EV1", "decided", START + 100);
-    trade_for(c, "P3", 1, "EV1", 25, START + 200);
+    trade_for(c, "Q0", 1, "EV1", 25, START + 200);
     candidate(c, 2, "EV2", "decided", START + 30 * DAY - 60);
     // Opened after the window closed: not a run buy.
-    trade_for(c, "P3", 2, "EV2", 25, START + 30 * DAY + 5);
+    trade_for(c, "Q0", 2, "EV2", 25, START + 30 * DAY + 5);
     let s = status::build(c, &f.settings, START + 31 * DAY).unwrap();
     assert_eq!(s["funnel"]["p3_buys"], 1);
 }
@@ -1177,27 +1184,27 @@ fn verdict_is_per_policy() {
     let f = started();
     let c = &f.conn;
     candidate(c, 1, "EV", "decided", START + 100);
-    // 30 settled trades per policy on distinct events: P0 loses, P1 wins.
+    // 30 settled trades per policy on distinct events: Q0 loses, Q1 wins.
     for i in 0..30 {
-        let t0 = trade_for(c, "P0", 1, &format!("A{i}"), 10, START + 200);
+        let t0 = trade_for(c, "Q0", 1, &format!("A{i}"), 10, START + 200);
         settle(c, t0, -100, START + 300 + i);
-        let t1 = trade_for(c, "P1", 1, &format!("B{i}"), 10, START + 200);
+        let t1 = trade_for(c, "Q1", 1, &format!("B{i}"), 10, START + 200);
         settle(c, t1, 100, START + 300 + i);
     }
     let now = START + 40 * DAY;
-    let p0 = run::load_verdict(c, Policy::P0, now).unwrap();
-    let p1 = run::load_verdict(c, Policy::P1, now).unwrap();
+    let p0 = run::load_verdict(c, Policy::Q0, now).unwrap();
+    let p1 = run::load_verdict(c, Policy::Q1, now).unwrap();
     assert_eq!((p0.n, p0.label.as_str()), (30, "SHUT OFF"));
     assert_eq!((p1.n, p1.label.as_str()), (30, "KEEP"));
     assert!(p0.pnl_c < 0 && p1.pnl_c > 0);
-    let p2 = run::load_verdict(c, Policy::P2, now).unwrap();
+    let p2 = run::load_verdict(c, Policy::Q2, now).unwrap();
     assert_eq!((p2.n, p2.label.as_str()), (0, "NOT ENOUGH TRADES"));
     let all = run::load_verdicts(c, now).unwrap();
-    assert_eq!(all.len(), 4);
-    assert_eq!(all[&Policy::P1], p1);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[&Policy::Q1], p1);
     assert_eq!(run::settled_trades(c, None, i64::MAX).unwrap().len(), 60);
     assert_eq!(
-        run::settled_trades(c, Some(Policy::P0), i64::MAX)
+        run::settled_trades(c, Some(Policy::Q0), i64::MAX)
             .unwrap()
             .len(),
         30
@@ -1242,8 +1249,8 @@ fn voids_excluded_from_verdict_and_win_rate() {
     let c = &f.conn;
     candidate(c, 1, "EV1", "decided", START + 100);
     candidate(c, 2, "EV2", "decided", START + 100);
-    let t1 = trade_for(c, "P3", 1, "EV1", 25, START + 200);
-    let t2 = trade_for(c, "P3", 2, "EV2", 25, START + 200);
+    let t1 = trade_for(c, "Q0", 1, "EV1", 25, START + 200);
+    let t2 = trade_for(c, "Q0", 2, "EV2", 25, START + 200);
     settle(c, t1, 400, START + 3600);
     settle_as(c, t2, "void", 0, START + 3600);
     let s = status::build(c, &f.settings, START + 7200).unwrap();

@@ -116,7 +116,7 @@ pub struct OpenRequest<'a> {
     /// Refuse once this policy already holds this many open trades in the event.
     pub max_open_per_event: i64,
     /// Refuse (`size_too_small`) when the walk fills fewer contracts than this: [`crate::policy::MIN_CONTRACTS`]
-    /// for the limit fill (spec section 7: fewer than 5 contracts is no trade), 1 for P0's run-1 walk.
+    /// for the limit fill (spec section 7: fewer than 5 contracts is no trade).
     pub min_contracts: i64,
     pub now: i64,
 }

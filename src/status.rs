@@ -1,8 +1,8 @@
 //! `status.json` for wall tile 15 (spec section 12): built from the database, written atomically every minute.
 //!
-//! Four policies are paper-traded side by side: P0 the run-1 control (run-1 rules and review, run-1 book walk), P1
-//! the R4 prefilter rules alone, P2 the rules plus a Sonnet bars-only review (v2 prompt), P3 the rules plus a
-//! Sonnet review with web search. The headline `verdict` is P3's; `verdicts` and `policies[]` carry all four.
+//! Three policies are paper-traded side by side under the R5 prefilter: Q0 the rules alone, Q1 the rules plus a
+//! Haiku dossier and a Sonnet decision, Q2 the same dossier and a Haiku decision. The headline `verdict` is
+//! Q0's; `verdicts` and `policies[]` carry all three.
 //!
 //! Definitions the tile relies on:
 //! - **lights** (`ok` / `warn` / `down`, or `off` when the phase switches the part off): the watcher, scorer,
@@ -19,17 +19,18 @@
 //!   `bought_by_policy` counts `policy_decisions` rows with decision `buy` for those candidates;
 //!   `dedup_suppressed` counts suppressed repeat scores.
 //! - **funnel** (run totals): `math_pit` candidates created in the run window, `prefilter_passed` of those the
-//!   ones whose P1 decision row has `prefilter_ok = 1`, `p3_buys` P3 paper trades opened in the run window.
+//!   ones whose Q0 decision row has `prefilter_ok = 1`, `p3_buys` Q0 paper trades opened in the run window (the
+//!   v2 key name, kept for the tile hook until the v3 status feed lands).
 //! - **trades**: all-policy totals; `settled` counts every settlement, `voids` those that resolved neither
 //!   yes nor no (R21: left out of a verdict's `n`, its range and the win rate). `policies[]` splits the same
 //!   counts per policy (plus `open` and `pnl_c`) next to that policy's verdict.
 //! - **labels**: run-window candidates by derived label (`labels::label_of`), and `labels` rows by status
 //!   (`passes_pending` = `pending`, `passes_deferred` = `cap_deferred`).
 //! - **spend**: LLM spend in USD and web searches (`llm_calls.search_count`) today and over the run;
-//!   `search_allowed` is false once day or run spend passes 80 % of its cap (new P3 searches stop).
+//!   `search_allowed` is false once day or run spend passes 80 % of its cap (new dossiers stop).
 //! - **series.days**: one point per UTC day of the run. `open_mtm_c` is the unrealised P&L of positions open at
 //!   the end of that day, marked at the last stored mid (`contracts x mid - cost - fee`). `pnl_cum_c`,
-//!   `win_rate_cum` and the `ci_*` fields are P3's; `pnl_cum_c_by_policy` is the settled P&L up to that day's
+//!   `win_rate_cum` and the `ci_*` fields are Q0's; `pnl_cum_c_by_policy` is the settled P&L up to that day's
 //!   end for each policy. Spend is LLM spend; `net_after_costs_cum_c = pnl_cum_c - spend in cents`.
 //! - **score_hist**: scores stored in the last 24 h in 10-point buckets from 40 (empty when there are none).
 
@@ -213,12 +214,12 @@ fn funnel(conn: &Connection, window: (i64, i64), from: i64, to: i64) -> rusqlite
             "SELECT COUNT(*) FROM candidates c WHERE c.created_ts >= ?1 AND c.created_ts < ?2
              AND c.created_ts >= ?3 AND c.created_ts < ?4
              AND EXISTS (SELECT 1 FROM policy_decisions d
-                         WHERE d.candidate_id = c.id AND d.policy = 'P1' AND d.prefilter_ok = 1)",
+                         WHERE d.candidate_id = c.id AND d.policy = 'Q0' AND d.prefilter_ok = 1)",
             params![start, end, from, to],
         )?,
         "p3_buys": count(
             conn,
-            "SELECT COUNT(*) FROM paper_trades WHERE policy = 'P3' AND opened_ts >= ?1 AND opened_ts < ?2
+            "SELECT COUNT(*) FROM paper_trades WHERE policy = 'Q0' AND opened_ts >= ?1 AND opened_ts < ?2
              AND opened_ts >= ?3 AND opened_ts < ?4",
             params![start, end, from, to],
         )?,
@@ -274,7 +275,7 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
     while d <= last {
         let day_end = (d + DAY_S).min(last + 1);
         let f = funnel(conn, (start, end), d, d + DAY_S)?;
-        let settled = run::settled_trades(conn, Some(Policy::P3), day_end)?;
+        let settled = run::settled_trades(conn, Some(Policy::Q0), day_end)?;
         let v = run::verdict(&settled);
         // Voids are not wins or losses (ruling R21).
         let decided: Vec<_> = settled.iter().filter(|t| !t.void).collect();
@@ -283,7 +284,7 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
         let spend = run::spend_between(conn, start, day_end)?;
         let mut by_policy = serde_json::Map::new();
         for p in Policy::ALL {
-            let pnl: i64 = if p == Policy::P3 {
+            let pnl: i64 = if p == Policy::Q0 {
                 v.pnl_c
             } else {
                 run::settled_trades(conn, Some(p), day_end)?
@@ -313,7 +314,7 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
     Ok(days)
 }
 
-/// One entry per policy, P0 first: settled and open trades, voids, settled P&L and the verdict.
+/// One entry per policy, Q0 first: settled and open trades, voids, settled P&L and the verdict.
 fn policies(conn: &Connection, verdicts: &BTreeMap<Policy, run::Verdict>) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for p in Policy::ALL {
@@ -475,7 +476,7 @@ pub fn build(conn: &Connection, settings: &Settings, now: i64) -> Result<Value> 
             )?,
             "pnl_c": count(conn, "SELECT COALESCE(SUM(pnl_c), 0) FROM settlements", [])?,
         },
-        "verdict": serde_json::to_value(&verdicts[&Policy::P3])?,
+        "verdict": serde_json::to_value(&verdicts[&Policy::Q0])?,
         "verdicts": serde_json::to_value(&verdicts_json)?,
         "policies": policies(conn, &verdicts)?,
         "labels": label_counts(conn, window)?,

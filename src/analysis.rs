@@ -3,7 +3,7 @@
 //! Port of `scripts/analysis/run1_2.py` (the reference for the counterfactual and the buckets). Sections of
 //! the JSON from [`build`]:
 //!
-//! - `funnel`: `candidates` created in the run window, how many are `decided`, how many passed P1's
+//! - `funnel`: `candidates` created in the run window, how many are `decided`, how many passed Q0's
 //!   prefilter, and `buys` (paper trades opened) per policy.
 //! - `policies`: per policy its [`run::Verdict`] (`verdict`) plus `win_rate`, `avg_win_c` and `avg_loss_c`
 //!   over its settled, non-void trades (`null` with none).
@@ -12,7 +12,7 @@
 //!   direction at the member's `to_c` (yes) or `100 - to_c` (no), no slippage, [`kalshi::taker_fee_cents`] at
 //!   the rounded price. Only candidates whose market resolved `yes` or `no` count; the rest are `unresolved`.
 //!   Tables (each an ordered array of `{bucket, n, wins, win_rate, pnl_c, per_contract_c, avg_px}`):
-//!   `by_policy_decision` (`P0 buy`, `P0 no_buy`, ... `P3 no_buy`), `by_direction`, `by_series_tag`,
+//!   `by_policy_decision` (`Q0 buy`, `Q0 no_buy`, ... `Q2 no_buy`), `by_direction`, `by_series_tag`,
 //!   `by_side_price` ([`SIDE_PRICE_BANDS`]), `by_max_print` ([`MAX_PRINT_BANDS`]) and `by_label`; `all` is the
 //!   one overall row.
 //! - `labels`: candidate counts by derived label (every run-window candidate, resolved or not).
@@ -294,7 +294,7 @@ fn funnel(conn: &Connection, start: i64, end: i64) -> Result<Value> {
             &format!(
                 "SELECT COUNT(*) FROM candidates c WHERE {in_window}
                  AND EXISTS (SELECT 1 FROM policy_decisions d
-                             WHERE d.candidate_id = c.id AND d.policy = 'P1' AND d.prefilter_ok = 1)"
+                             WHERE d.candidate_id = c.id AND d.policy = 'Q0' AND d.prefilter_ok = 1)"
             ),
             start,
             end,

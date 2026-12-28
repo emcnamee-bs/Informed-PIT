@@ -10,7 +10,7 @@
 //!   `cap_deferred` (retried after the next UTC midnight) and stops the batch; other errors retry every
 //!   [`RETRY_S`] up to [`MAX_ATTEMPTS`] attempts; a row more than [`OVERDUE_EXPIRE_S`] past due, or any row once
 //!   the run cap is hit, is `expired`.
-//! - [`derive`] and [`label_of`] turn the passes and the P3 search review into the final label.
+//! - [`derive`] and [`label_of`] turn the passes and the stored review (the dossier from Task 7 on) into the final label.
 
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, ToSql, Transaction};
@@ -183,7 +183,7 @@ pub fn user_prompt(ctx: &LabelContext) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Label {
-    /// The P3 search review already found a public explanation.
+    /// The stored review (run-2 `sonnet_reviews` until Task 7 reads the dossier) already found a public explanation.
     ExplainedAtReview,
     /// A pass found an explanation published before the move started.
     ExplainedBeforeMove,
@@ -215,7 +215,7 @@ pub struct PassRow {
     pub timing: Option<String>,
 }
 
-/// Spec 8.2. `review_explained` is the P3 search review's `explained_by_public_info`, true only when it named a
+/// Spec 8.2. `review_explained` is the stored review's `explained_by_public_info`, true only when it named a
 /// URL-bearing explaining source ([`label_of`]); a pass's `explained` is stored true only with a source URL
 /// (a pass that said explained without one is stored `explained = 0`, reason `explained_no_source`).
 pub fn derive(review_explained: Option<bool>, passes: &[PassRow]) -> Label {
@@ -253,7 +253,7 @@ pub fn has_explaining_url(sources_json: Option<&str>) -> bool {
         })
 }
 
-/// The derived label of a candidate from its stored passes and its P3 search review (the newest one). The review
+/// The derived label of a candidate from its stored passes and its stored review (the newest one). The review
 /// counts as explained only when it said so and named an explaining source with a URL.
 pub fn label_of(conn: &Connection, candidate_id: i64) -> rusqlite::Result<Label> {
     let review: Option<bool> = conn

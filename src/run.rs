@@ -14,8 +14,8 @@
 //!   `on_score`; `expire_old` (in every phase); settlement every 10 minutes; `status.json` every minute. A tick that
 //!   overruns skips the missed minute(s) (logged as `tick_overrun`; the watcher logs the gaps itself).
 //! - **investigator task**: pulls the next queued candidate while the run is active and not paused, and runs
-//!   it to its end through all four policies (a refused LLM call is that policy's `cap_skipped:<scope>`; P3's
-//!   search review stops at 80 % of a cap). An investigation takes minutes; because it awaits network I/O, the
+//!   it to its end through all three policies (a refused LLM call is that policy's `cap_skipped:<scope>`; the
+//!   dossier stops at 80 % of a cap). An investigation takes minutes; because it awaits network I/O, the
 //!   minute task keeps ticking meanwhile.
 //! - **labeller task**: every 60 s, [`labels::run_due`] in every phase except not-started and finished, unless
 //!   paused; heartbeat `hb:labeller`.
@@ -278,8 +278,8 @@ pub fn spend_run(conn: &Connection, now: i64) -> rusqlite::Result<f64> {
     spend_between(conn, since, now + 1)
 }
 
-/// Share of a cap at which new P3 search reviews stop (spec section 9); bars-only reviews and labelling
-/// passes continue to 100 %.
+/// Share of a cap at which new dossiers stop (spec section 8); decision calls and labelling passes
+/// continue to 100 %.
 pub const SEARCH_PRESSURE: f64 = 0.8;
 
 /// For the status feed only: day or run spend is at its cap. It gates nothing: a refused call is recorded by
@@ -289,7 +289,7 @@ pub fn cap_hit(conn: &Connection, settings: &Settings, now: i64) -> rusqlite::Re
         || spend_run(conn, now)? >= settings.run_usd_cap)
 }
 
-/// A new P3 search review may start: day spend and run spend are both under 80 % of their caps.
+/// A new dossier may start: day spend and run spend are both under 80 % of their caps.
 pub fn search_allowed(conn: &Connection, settings: &Settings, now: i64) -> rusqlite::Result<bool> {
     Ok(
         spend_today(conn, now)? < SEARCH_PRESSURE * settings.daily_usd_cap
@@ -312,7 +312,7 @@ pub fn run_cap_hit(conn: &Connection, settings: &Settings, now: i64) -> rusqlite
 
 /// The candidate the investigator should take now: `None` unless the run is active and not paused; else
 /// [`candidates::next_queued`]. The LLM caps do not stop it (each policy whose call the governor refuses
-/// records `cap_skipped:<scope>` for itself, and P1 spends nothing).
+/// records `cap_skipped:<scope>` for itself, and Q0 spends nothing).
 pub fn next_investigation(conn: &Connection, settings: &Settings, now: i64) -> Result<Option<i64>> {
     if !matches!(phase(conn, now)?, Phase::Active { .. }) || is_paused(conn, &settings.data_dir)? {
         return Ok(None);
@@ -756,7 +756,7 @@ pub enum InvestigatorStep {
     Worked,
 }
 
-/// One investigator step: investigate the next candidate, if any, with P3's search review allowed only while
+/// One investigator step: investigate the next candidate, if any, with the dossier allowed only while
 /// spend is under 80 % of both caps (`deps.search_allowed` is set from [`search_allowed`] here, before the
 /// run). A `run_one` error (the candidate's state could not be written) is recorded and the candidate is
 /// recovered (`failed`, reason `restart`) rather than left `investigating`. Other database errors are

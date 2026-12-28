@@ -111,12 +111,12 @@ fn seed(c: &Connection) {
     cache_result(c, "TA", "no");
     cache_result(c, "TB", "no");
     cache_result(c, "TD", "yes");
-    decision(c, 1, "P0", None, "buy");
-    decision(c, 1, "P1", Some(1), "no_buy");
-    decision(c, 1, "P3", None, "no_buy");
-    decision(c, 2, "P0", None, "no_buy");
-    decision(c, 2, "P1", Some(0), "no_buy");
-    decision(c, 3, "P0", None, "buy");
+    decision(c, 1, "Q0", Some(1), "buy");
+    decision(c, 1, "Q1", None, "no_buy");
+    decision(c, 1, "Q2", None, "no_buy");
+    decision(c, 2, "Q0", Some(0), "no_buy");
+    decision(c, 2, "Q1", None, "no_buy");
+    decision(c, 3, "Q0", None, "buy");
 }
 
 #[tokio::test]
@@ -124,11 +124,11 @@ async fn counterfactual_buckets_from_seeded_results() {
     let f = started();
     let c = &f.conn;
     seed(c);
-    // A real P0 trade on candidate 1: filled at 65 (3 above the candidate price), settled for 830.
+    // A real Q0 trade on candidate 1: filled at 65 (3 above the candidate price), settled for 830.
     c.execute(
         "INSERT INTO paper_trades (id, candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c,
                                    avg_price_c, levels_json, close_ts, opened_ts, status)
-         VALUES (1, 1, 'P0', 'EV1', 'TA', 'no', 25, 1625, 45, 65, '[]', ?1, ?2, 'settled')",
+         VALUES (1, 1, 'Q0', 'EV1', 'TA', 'no', 25, 1625, 45, 65, '[]', ?1, ?2, 'settled')",
         params![START + DAY, START + 150],
     )
     .unwrap();
@@ -168,14 +168,14 @@ async fn counterfactual_buckets_from_seeded_results() {
     assert_eq!(bucket(by_dir, "yes")["per_contract_c"], -32.52); // -813 / 25
 
     let by_dec = &cf["by_policy_decision"];
-    assert_eq!(bucket(by_dec, "P0 buy")["n"], 1);
-    assert_eq!(bucket(by_dec, "P0 buy")["wins"], 1);
-    assert_eq!(bucket(by_dec, "P0 no_buy")["n"], 1);
-    assert_eq!(bucket(by_dec, "P0 no_buy")["wins"], 0);
-    assert_eq!(bucket(by_dec, "P1 no_buy")["n"], 2);
-    assert_eq!(bucket(by_dec, "P1 buy")["n"], 0);
-    assert_eq!(bucket(by_dec, "P3 no_buy")["n"], 1);
-    assert_eq!(bucket(by_dec, "P2 buy")["n"], 0);
+    assert_eq!(bucket(by_dec, "Q0 buy")["n"], 1);
+    assert_eq!(bucket(by_dec, "Q0 buy")["wins"], 1);
+    assert_eq!(bucket(by_dec, "Q0 no_buy")["n"], 1);
+    assert_eq!(bucket(by_dec, "Q0 no_buy")["wins"], 0);
+    assert_eq!(bucket(by_dec, "Q1 no_buy")["n"], 2);
+    assert_eq!(bucket(by_dec, "Q1 buy")["n"], 0);
+    assert_eq!(bucket(by_dec, "Q2 no_buy")["n"], 1);
+    assert_eq!(bucket(by_dec, "Q2 buy")["n"], 0);
 
     let by_tag = &cf["by_series_tag"];
     assert_eq!(bucket(by_tag, "news")["pnl_c"], pnl_a);
@@ -198,30 +198,30 @@ async fn counterfactual_buckets_from_seeded_results() {
     assert_eq!(v["labels"]["incomplete"], 3);
     assert_eq!(bucket(&cf["by_label"], "incomplete")["n"], 2);
 
-    // Funnel: three in the window (D is before it), all decided; P1's prefilter passed for A only.
+    // Funnel: three in the window (D is before it), all decided; Q0's prefilter passed for A only.
     let fun = &v["funnel"];
     assert_eq!(fun["candidates"], 3);
     assert_eq!(fun["decided"], 3);
     assert_eq!(fun["prefilter_passed"], 1);
-    assert_eq!(fun["buys"]["P0"], 1);
-    assert_eq!(fun["buys"]["P3"], 0);
+    assert_eq!(fun["buys"]["Q0"], 1);
+    assert_eq!(fun["buys"]["Q2"], 0);
 
-    // Slippage: P0's one settled trade made 830 against 908 at the candidate price, filled 3 c above it.
-    let slip = &v["slippage"]["P0"];
+    // Slippage: Q0's one settled trade made 830 against 908 at the candidate price, filled 3 c above it.
+    let slip = &v["slippage"]["Q0"];
     assert_eq!(slip["n"], 1);
     assert_eq!(slip["actual_pnl_c"], 830);
     assert_eq!(slip["counterfactual_pnl_c"], pnl_a);
     assert_eq!(slip["avg_slip_c"], 3.0);
-    assert_eq!(v["slippage"]["P3"]["n"], 0);
+    assert_eq!(v["slippage"]["Q2"]["n"], 0);
 
     // Policies: the verdict plus win rate and average win / loss over settled trades.
-    let p0 = &v["policies"]["P0"];
-    assert_eq!(p0["verdict"]["n"], 1);
-    assert_eq!(p0["verdict"]["pnl_c"], 830);
-    assert_eq!(p0["win_rate"], 1.0);
-    assert_eq!(p0["avg_win_c"], 830.0);
-    assert_eq!(p0["avg_loss_c"], Value::Null);
-    assert_eq!(v["policies"]["P2"]["win_rate"], Value::Null);
+    let q0 = &v["policies"]["Q0"];
+    assert_eq!(q0["verdict"]["n"], 1);
+    assert_eq!(q0["verdict"]["pnl_c"], 830);
+    assert_eq!(q0["win_rate"], 1.0);
+    assert_eq!(q0["avg_win_c"], 830.0);
+    assert_eq!(q0["avg_loss_c"], Value::Null);
+    assert_eq!(v["policies"]["Q2"]["win_rate"], Value::Null);
 }
 
 #[tokio::test]
@@ -242,7 +242,7 @@ async fn text_render_has_every_table_header() {
     ] {
         assert!(text.contains(header), "{header} missing from:\n{text}");
     }
-    for bucket in ["P0 buy", "[60,75)", "[200,1000)", "sports", "incomplete"] {
+    for bucket in ["Q0 buy", "[60,75)", "[200,1000)", "sports", "incomplete"] {
         assert!(text.contains(bucket), "{bucket} missing from:\n{text}");
     }
     assert!(text.contains("unresolved: 1"), "{text}");

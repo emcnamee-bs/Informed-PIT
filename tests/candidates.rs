@@ -468,10 +468,10 @@ fn queue_timeout_records_one_no_buy_per_policy() {
     let Outcome::NewCandidate(id) = feed(&c, &l, "M1", "EV", &yes(85.0, 60, T0), T0) else {
         panic!()
     };
-    // An earlier attempt already recorded P1: it keeps its row.
+    // An earlier attempt already recorded Q1: it keeps its row.
     c.execute(
         "INSERT INTO policy_decisions (candidate_id, policy, ts, decision, reason, side)
-         VALUES (?1, 'P1', ?2, 'no_buy', 'prefilter:side_price', 'yes')",
+         VALUES (?1, 'Q1', ?2, 'no_buy', 'prefilter:side_price', 'yes')",
         params![id, T0],
     )
     .unwrap();
@@ -487,9 +487,9 @@ fn queue_timeout_records_one_no_buy_per_policy() {
         .collect()
     };
     let got = rows(&c);
-    assert_eq!(got.len(), 4);
+    assert_eq!(got.len(), 3);
     for (p, d, r) in &got {
-        if p == "P1" {
+        if p == "Q1" {
             assert_eq!(r, "prefilter:side_price");
         } else {
             assert_eq!((d.as_str(), r.as_str()), ("no_buy", "queue_timeout"), "{p}");
@@ -500,7 +500,7 @@ fn queue_timeout_records_one_no_buy_per_policy() {
             &c,
             "SELECT COUNT(*) FROM events WHERE kind = 'policy_decision'"
         ),
-        3
+        2
     );
     // A second call changes nothing.
     assert_eq!(expire_old(&c, &l, T0 + 30 * 60).unwrap(), 0);

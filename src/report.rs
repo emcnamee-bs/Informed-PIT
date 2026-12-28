@@ -1,8 +1,8 @@
 //! `informed-pit report <candidate_id>`: the whole trail of one candidate, as JSON or readable text.
 //!
 //! Sections in pipeline order: `candidate`, `members` (its markets), the RSS `searches`, the Sonnet `reviews`
-//! (kind, decision, probability, `sources` parsed from `sources_json`, reasoning), the four `policy_decisions`
-//! (P0 to P3, every column), the `labels` (the stored passes and the `derived_label`), `llm_calls` (metering
+//! (run-2 rows only; never written in v3), the three `policy_decisions`
+//! (Q0 to Q2, every column), the `labels` (the stored passes and the `derived_label`), `llm_calls` (metering
 //! only, not the prompt bodies, which stay in the table), `paper_trades`, `settlements`, `events` and `errors`.
 
 use anyhow::{bail, Result};

@@ -214,7 +214,7 @@ fn p(status: &str, explained: Option<bool>, timing: Option<&str>) -> PassRow {
 #[test]
 fn derive_rules() {
     let ok_no = || p("ok", Some(false), None);
-    // The P3 review found a public explanation: that wins over everything.
+    // The stored review found a public explanation: that wins over everything.
     assert_eq!(
         derive(Some(true), &[ok_no(), ok_no(), ok_no()]),
         Label::ExplainedAtReview
