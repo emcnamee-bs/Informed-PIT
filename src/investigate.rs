@@ -18,9 +18,25 @@
 //!   minutes ([`RETRY_BACKOFF_S`]; honoured by [`crate::candidates::next_queued`]); the fourth failure is
 //!   `failed`. Every status change is a `candidate_state` row in `events` (and a JSONL line).
 //!
-//! **Scaffold (Task 2 of the v3 build):** Q0 decides on R5 alone and opens the taker shadow fill; Q1 and Q2
-//! record `no_buy` / `no_decision` (detail `{"scaffold": true}`) until the dossier and decision calls land
-//! (Task 6 replaces [`pipeline`] and [`run_policy`]; [`build_input`] already yields the v3 [`Investigation`]).
+//! **The v3 flow per candidate** (spec sections 4, 6, 7, 8, 9), in this order:
+//!
+//! 1. **Q0** decides on R5 alone, on the first snapshot. When R5 fails, the candidate may be in the shadow
+//!    sample (`PIT_SAMPLE_NON_R5`, [`policy::sampled`]). The one label pass ([`crate::labels::schedule`]) is
+//!    scheduled here, when R5 passed on Q0's view or the candidate is sampled; a failed-R5 candidate gets none.
+//! 2. **The dossier** ([`crate::dossier::build`], one Haiku research call) when R5 passed or sampled: a row
+//!    already stored (a retry) is reused; under search pressure (`Deps::search_allowed` false) none is built
+//!    and Q1/Q2 record `cap_skipped:search_pressure`; the governor's refusal is `cap_skipped:<scope>`, the
+//!    candidate's deadline `stale` (`{"stage": "dossier_deadline"}`), any other failure `dossier_error`.
+//! 3. **Q1 (Sonnet) then Q2 (Haiku)**, each on a fresh snapshot: R5 failed and not sampled -> `prefilter:<why>`
+//!    with no call; else [`crate::decide::run`] on the dossier (a stored decision is reused), then a fresh
+//!    snapshot again and [`policy::decide`] on the model's verdict at the maker limit. A sampled R5 failure
+//!    stores the model's answer but never buys: the row stays `prefilter:<why>` with `sampled = 1`, the
+//!    probability and `detail.shadow_decision` (`shadow_buy` / `shadow_no_buy`).
+//! 4. **Two shadow fills per buy** ([`open_fills`]): the maker order first ([`crate::maker::place`] at
+//!    [`policy::limit_maker_c`]; refused for exposure -> `no_buy` / `paper_event_exposure`, no taker attempt),
+//!    then the taker book walk ([`paper::open_outcome`] to [`policy::limit_taker_c`]); a refused taker fill
+//!    keeps the buy as `taker_refused:<why>` with `trade_id` NULL. The row's `limit_c` is the maker limit; its
+//!    detail carries `limit_taker_c`, `maker_order_id` and `size`.
 //!
 //! Single-threaded by design: the SQLite connection is not `Send`, and candidates are handled one at a time.
 
@@ -31,16 +47,20 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::config::Settings;
+use crate::decide::{self, DecisionInput, Outcome};
 use crate::decisions::{record, Row};
+use crate::dossier::{self, Dossier};
 use crate::eventlog::EventLog;
 use crate::features::{self, OrderFlow};
 use crate::http::Http;
 use crate::kalshi::{Client, Market, Side};
-use crate::llm::Llm;
+use crate::labels;
+use crate::llm::{Llm, LlmError};
+use crate::maker::{self, PlaceOutcome};
 use crate::news::{self, NewsEndpoints};
 use crate::paper::{self, OpenOutcome};
 use crate::policy::{self, Policy, PrefilterInput};
-use crate::review::{Investigation, ReviewBar, ReviewMarket};
+use crate::review::{self, Investigation, ReviewBar, ReviewMarket};
 use crate::score;
 use crate::watcher::mid_c;
 
@@ -100,6 +120,7 @@ struct Candidate {
     created_ts: i64,
     attempts: i64,
     series_tag: String,
+    event_ticker: String,
 }
 
 /// One member market and its stored score.
@@ -196,7 +217,8 @@ pub fn recover_on_boot(conn: &Connection, log: &EventLog) -> Result<usize> {
 fn load_candidate(conn: &Connection, id: i64) -> Result<Candidate> {
     let row = conn
         .query_row(
-            "SELECT status, direction, move_start_ts, created_ts, attempts, COALESCE(series_tag, '')
+            "SELECT status, direction, move_start_ts, created_ts, attempts, COALESCE(series_tag, ''),
+                    event_ticker
              FROM candidates WHERE id = ?1",
             [id],
             |r| {
@@ -207,6 +229,7 @@ fn load_candidate(conn: &Connection, id: i64) -> Result<Candidate> {
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             },
         )
@@ -225,6 +248,7 @@ fn load_candidate(conn: &Connection, id: i64) -> Result<Candidate> {
         created_ts: row.3,
         attempts: row.4,
         series_tag: row.5,
+        event_ticker: row.6,
     })
 }
 
@@ -391,57 +415,6 @@ pub async fn run_one(
     }
 }
 
-/// Load, search once, then let every policy without a decision decide. Returns the candidate's buys.
-async fn pipeline(
-    deps: &Deps<'_>,
-    llm: &Llm<'_>,
-    cand: &Candidate,
-    now_fn: &dyn Fn() -> i64,
-) -> Result<i64> {
-    let (conn, id) = (deps.conn, cand.id);
-    let members = load_members(conn, id)?;
-    let tickers: Vec<String> = members.iter().map(|m| m.ticker.clone()).collect();
-    let done = decided_policies(conn, id)?;
-    let todo: Vec<Policy> = Policy::ALL
-        .into_iter()
-        .filter(|p| !done.contains(p.as_str()))
-        .collect();
-
-    let markets = fetch_markets(deps, &tickers).await?;
-    let Some(best_market) = markets.get(&members[0].ticker) else {
-        // Nothing to decide on: every policy records it, and the candidate is done (not retried).
-        for policy in todo {
-            let detail = json!({"ticker": members[0].ticker});
-            let row = Row::new(policy).no_buy("market_unavailable", detail);
-            record(deps.conn, deps.log, cand.id, cand.direction, row, now_fn())?;
-        }
-        return Ok(count_buys(conn, id)?);
-    };
-
-    // One Bing request on the market title, for the record (a retry does not repeat it).
-    let searched: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM searches WHERE candidate_id = ?1)",
-        [id],
-        |r| r.get(0),
-    )?;
-    if !searched {
-        news::search_title(deps.http, conn, deps.log, deps.news, &best_market.title, id).await;
-    }
-
-    let input = build_input(conn, cand, &members, &markets, now_fn())?;
-    let mut first = Some(markets);
-    for policy in todo {
-        // The first policy decides on the snapshot just read; each later one reads its own.
-        let markets = match first.take() {
-            Some(m) => m,
-            None => fetch_markets(deps, &tickers).await?,
-        };
-        let row = run_policy(deps, llm, cand, &members, &input, policy, markets, now_fn).await?;
-        record(deps.conn, deps.log, cand.id, cand.direction, row, now_fn())?;
-    }
-    Ok(count_buys(conn, id)?)
-}
-
 /// What a policy sees of the best market at one moment.
 struct View {
     /// Mid of the move's side, in cents (`None` without a quote).
@@ -487,47 +460,373 @@ fn view(cand: &Candidate, best: &Member, m: &Market, now: i64) -> View {
     }
 }
 
-/// One policy's decision on the candidate, as its `policy_decisions` row. `markets` is the snapshot the
-/// policy decides on. Per-policy problems (staleness, a refused fill) are rows; only database and Kalshi read
-/// errors are `Err`. Scaffold: Q0 buys on R5 alone; Q1 and Q2 have no decision call yet.
-#[allow(clippy::too_many_arguments)]
-async fn run_policy(
+/// What the pipeline shares with every policy step of one candidate.
+struct Ctx<'a> {
+    deps: &'a Deps<'a>,
+    llm: &'a Llm<'a>,
+    cand: &'a Candidate,
+    /// Member markets, best first.
+    members: &'a [Member],
+    tickers: &'a [String],
+    /// What the models are shown, built once on the first snapshot.
+    input: &'a Investigation,
+    /// `created_ts + MAX_ELAPSED_S`: the LLM calls' deadline, the same moment as the staleness rule.
+    deadline: i64,
+    /// A failed-R5 candidate in the shadow sample: the dossier and both decisions run, nothing is bought.
+    sampled: bool,
+    now_fn: &'a dyn Fn() -> i64,
+}
+
+impl Ctx<'_> {
+    fn best(&self) -> &Member {
+        &self.members[0]
+    }
+
+    fn now(&self) -> i64 {
+        (self.now_fn)()
+    }
+}
+
+/// The dossier step's outcome, as Q1 and Q2 see it.
+enum DossierState {
+    /// R5 failed on Q0's view and the candidate is not sampled: no research, no decision call.
+    NotWanted,
+    /// A dossier (its row id) to decide on: built now or reused from an earlier attempt.
+    Ready(i64, Box<Dossier>),
+    /// Not built: the governor refused it (`day`, `run`) or the loop's 80 % brake (`search_pressure`).
+    CapSkipped(&'static str),
+    /// The candidate's deadline passed before or during the research call.
+    Stale,
+    /// The research call failed (API, HTTP, bad JSON after the retry, ...).
+    Error(String),
+}
+
+/// Load, search once, then run Q0, the dossier, Q1 and Q2 for the policies without a decision. Returns the
+/// candidate's buys.
+async fn pipeline(
     deps: &Deps<'_>,
-    _llm: &Llm<'_>,
+    llm: &Llm<'_>,
     cand: &Candidate,
-    members: &[Member],
-    _input: &Investigation,
-    policy: Policy,
-    markets: HashMap<String, Market>,
+    now_fn: &dyn Fn() -> i64,
+) -> Result<i64> {
+    let (conn, id) = (deps.conn, cand.id);
+    let members = load_members(conn, id)?;
+    let tickers: Vec<String> = members.iter().map(|m| m.ticker.clone()).collect();
+    let done = decided_policies(conn, id)?;
+    let todo = |p: Policy| !done.contains(p.as_str());
+    let best = &members[0];
+
+    let markets = fetch_markets(deps, &tickers).await?;
+    if !markets.contains_key(&best.ticker) {
+        // Nothing to decide on: every policy records it, and the candidate is done (not retried).
+        for policy in Policy::ALL.into_iter().filter(|&p| todo(p)) {
+            let row = Row::new(policy).no_buy("market_unavailable", json!({"ticker": best.ticker}));
+            record(conn, deps.log, id, cand.direction, row, now_fn())?;
+        }
+        return Ok(count_buys(conn, id)?);
+    }
+
+    // One Bing request on the market title, for the record (a retry does not repeat it).
+    let searched: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM searches WHERE candidate_id = ?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if !searched {
+        let title = &markets[&best.ticker].title;
+        news::search_title(deps.http, conn, deps.log, deps.news, title, id).await;
+    }
+
+    let input = build_input(conn, cand, &members, &markets, now_fn())?;
+
+    // Q0 on the snapshot just read. Whether R5 passed on that view (and whether a failed candidate is in the
+    // shadow sample) decides the dossier and the label pass; a retry reads both back from Q0's row.
+    let (r5_passed, sampled) = if todo(Policy::Q0) {
+        let v = view(cand, best, &markets[&best.ticker], now_fn());
+        let r5_passed = v.prefilter.is_ok();
+        let sampled = !r5_passed && policy::sampled(id, deps.settings.sample_non_r5);
+        if r5_passed || sampled {
+            labels::schedule(conn, id, cand.move_start_ts)?;
+        }
+        let row = run_q0(deps, cand, best, v, &markets, sampled, now_fn).await?;
+        record(conn, deps.log, id, cand.direction, row, now_fn())?;
+        (r5_passed, sampled)
+    } else {
+        let (r5_passed, sampled) = q0_verdict(conn, id)?;
+        if r5_passed || sampled {
+            labels::schedule(conn, id, cand.move_start_ts)?;
+        }
+        (r5_passed, sampled)
+    };
+
+    let llm_todo: Vec<Policy> = [Policy::Q1, Policy::Q2]
+        .into_iter()
+        .filter(|&p| todo(p))
+        .collect();
+    if llm_todo.is_empty() {
+        return Ok(count_buys(conn, id)?);
+    }
+    let ctx = Ctx {
+        deps,
+        llm,
+        cand,
+        members: &members,
+        tickers: &tickers,
+        input: &input,
+        deadline: cand.created_ts + MAX_ELAPSED_S,
+        sampled,
+        now_fn,
+    };
+    let dossier = dossier_step(&ctx, r5_passed).await?;
+    for policy in llm_todo {
+        // Each LLM policy decides on its own snapshot.
+        let markets = fetch_markets(deps, &tickers).await?;
+        let row = run_llm_policy(&ctx, policy, markets, &dossier).await?;
+        record(conn, deps.log, id, cand.direction, row, now_fn())?;
+    }
+    Ok(count_buys(conn, id)?)
+}
+
+/// What Q0's stored row says: `(prefilter_ok, sampled)`; a row without a prefilter result (market unavailable,
+/// an error) reads as a failed R5.
+fn q0_verdict(conn: &Connection, id: i64) -> rusqlite::Result<(bool, bool)> {
+    Ok(conn
+        .query_row(
+            "SELECT prefilter_ok, sampled FROM policy_decisions WHERE candidate_id = ?1 AND policy = 'Q0'",
+            [id],
+            |r| Ok((r.get::<_, Option<bool>>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?
+        .map(|(ok, sampled)| (ok.unwrap_or(false), sampled))
+        .unwrap_or((false, false)))
+}
+
+/// Q0's row on the snapshot `markets`: R5 alone (`v` is its view of the best market), then the two fills.
+async fn run_q0(
+    deps: &Deps<'_>,
+    cand: &Candidate,
+    best: &Member,
+    mut v: View,
+    markets: &HashMap<String, Market>,
+    sampled: bool,
     now_fn: &dyn Fn() -> i64,
 ) -> Result<Row> {
-    let best = &members[0];
-    let mut row = Row::new(policy);
-    let Some(m) = markets.get(&best.ticker) else {
-        return Ok(row.no_buy("market_unavailable", json!({"ticker": best.ticker})));
-    };
-    let mut v = view(cand, best, m, now_fn());
+    let mut row = Row::new(Policy::Q0);
+    row.sampled = sampled;
     row.seen(v.prefilter, v.side_mid_c);
     if let Some(why) = v.stale.take() {
         return Ok(row.no_buy("stale", why));
     }
-    // The probability margin is checked against the maker limit, which needs a price (the prefilter fails
-    // without one).
     let limit = v.side_mid_c.map(policy::limit_maker_c).unwrap_or(99);
-    if let Err(reason) = policy::decide(policy, v.prefilter, None, limit) {
-        let detail = if policy.uses_llm() {
-            json!({"scaffold": true})
-        } else {
-            json!({})
-        };
-        return Ok(row.no_buy(reason.as_string(), detail));
+    if let Err(reason) = policy::decide(Policy::Q0, v.prefilter, None, limit) {
+        return Ok(row.no_buy(reason.as_string(), json!({})));
     }
-    open_trade(deps, cand, row, &best.ticker, &markets, now_fn).await
+    open_fills(deps, cand, row, &best.ticker, markets, now_fn).await
 }
 
-/// Buy `ticker` for `row.policy` with the taker shadow fill (a book walk to the taker limit for the fixed-risk
-/// size), and finish the row.
-async fn open_trade(
+/// The dossier for Q1 and Q2: reused when stored, else built when R5 passed on Q0's view or the candidate is
+/// sampled, the loop allows a new research call and the deadline has not passed.
+async fn dossier_step(ctx: &Ctx<'_>, r5_passed: bool) -> Result<DossierState> {
+    let (deps, cand) = (ctx.deps, ctx.cand);
+    if !(r5_passed || ctx.sampled) {
+        return Ok(DossierState::NotWanted);
+    }
+    if let Some((id, d)) = dossier::load(deps.conn, cand.id)? {
+        deps.log
+            .log("dossier_reused", Some(cand.id), json!({"dossier_id": id}));
+        return Ok(DossierState::Ready(id, Box::new(d)));
+    }
+    if !deps.search_allowed {
+        return Ok(DossierState::CapSkipped("search_pressure"));
+    }
+    // No paid research for a candidate every policy will find stale: the client always sends a first
+    // request, so the deadline is checked here before it.
+    if ctx.now() >= ctx.deadline {
+        return Ok(DossierState::Stale);
+    }
+    let built = dossier::build(
+        ctx.llm,
+        deps.conn,
+        deps.log,
+        cand.id,
+        ctx.input,
+        Some(ctx.deadline),
+        ctx.sampled,
+        ctx.now(),
+    )
+    .await;
+    Ok(match built {
+        Ok((id, d)) => DossierState::Ready(id, Box::new(d)),
+        Err(LlmError::CapHit { scope }) => DossierState::CapSkipped(scope),
+        Err(LlmError::Deadline) => DossierState::Stale,
+        Err(e) => DossierState::Error(e.to_string()),
+    })
+}
+
+/// The probability a `decisions_llm` row stores (a `bad_output` row keeps the number the model gave, if any).
+fn llm_probability(conn: &Connection, decision_id: i64) -> rusqlite::Result<Option<f64>> {
+    conn.query_row(
+        "SELECT probability FROM decisions_llm WHERE id = ?1",
+        [decision_id],
+        |r| r.get(0),
+    )
+}
+
+/// One LLM policy's row (Q1 or Q2): its view of the best market on the snapshot `markets`, the decision call
+/// on `dossier`, then a fresh snapshot for the decision itself and the fills. Per-policy problems (staleness,
+/// a refused call, a refused fill) are rows; only database and Kalshi read errors are `Err`.
+async fn run_llm_policy(
+    ctx: &Ctx<'_>,
+    policy: Policy,
+    markets: HashMap<String, Market>,
+    dossier: &DossierState,
+) -> Result<Row> {
+    let (deps, cand, best) = (ctx.deps, ctx.cand, ctx.best());
+    let mut row = Row::new(policy);
+    row.sampled = ctx.sampled;
+    let Some(m) = markets.get(&best.ticker) else {
+        return Ok(row.no_buy("market_unavailable", json!({"ticker": best.ticker})));
+    };
+    let mut v = view(cand, best, m, ctx.now());
+    row.seen(v.prefilter, v.side_mid_c);
+    if let Some(why) = v.stale.take() {
+        return Ok(row.no_buy("stale", why));
+    }
+    // A failed R5 ends the policy here unless the candidate is sampled: then the call still runs as a shadow
+    // decision (`shadow` carries the prefilter reason the row keeps).
+    let shadow = match v.prefilter {
+        Ok(()) => None,
+        Err(why) if ctx.sampled => Some(why),
+        Err(why) => return Ok(row.no_buy(format!("prefilter:{why}"), json!({}))),
+    };
+    let (dossier_id, dossier) = match dossier {
+        DossierState::Ready(id, d) => (*id, d.as_ref()),
+        DossierState::NotWanted => {
+            // R5 failed on Q0's view (so no dossier was wanted) but passes on this one.
+            return Ok(row.no_buy("no_decision", json!({"dossier": "not_built"})));
+        }
+        DossierState::CapSkipped(scope) => {
+            return Ok(row.no_buy(format!("cap_skipped:{scope}"), json!({"stage": "dossier"})));
+        }
+        DossierState::Stale => {
+            return Ok(row.no_buy("stale", json!({"stage": "dossier_deadline"})));
+        }
+        DossierState::Error(e) => {
+            return Ok(row.no_buy("dossier_error", json!({"error": e})));
+        }
+    };
+    // The threshold the model is told: the maker limit at this view's side mid plus the margin. Without a
+    // quote there is nothing to decide at (a sampled candidate with no price).
+    let Some((limit_c, min_probability)) = review::buy_threshold(cand.direction, current_mid(m))
+    else {
+        return Ok(row.no_buy("prefilter:no_price", json!({})));
+    };
+    let hours = (m.close_ts - ctx.now()).div_euclid(3600);
+    let side_mid = policy::side_price(cand.direction, current_mid(m).unwrap_or(f64::NAN));
+    let card = dossier::card_for(side_mid, &cand.series_tag, Some(hours));
+    let din = DecisionInput {
+        investigation: ctx.input,
+        dossier,
+        limit_c,
+        min_probability,
+        card,
+    };
+    let before = ctx.now();
+    let stored = match decide::run(
+        ctx.llm,
+        deps.conn,
+        deps.log,
+        cand.id,
+        policy,
+        &din,
+        Some(ctx.deadline),
+        before,
+    )
+    .await
+    {
+        Ok(stored) => stored,
+        Err(LlmError::CapHit { scope }) => {
+            let detail = json!({"stage": "decision", "dossier_id": dossier_id});
+            return Ok(row.no_buy(format!("cap_skipped:{scope}"), detail));
+        }
+        Err(LlmError::Deadline) => {
+            let detail = json!({"stage": "decision_deadline", "dossier_id": dossier_id});
+            return Ok(row.no_buy("stale", detail));
+        }
+        Err(e) => {
+            let detail = json!({"error": e.to_string(), "dossier_id": dossier_id});
+            return Ok(row.no_buy("review_error", detail));
+        }
+    };
+    row.llm_decision_id = Some(stored.id);
+    let (decision, catalyst_used, probability) = match &stored.outcome {
+        Outcome::Ok(reply) => (
+            reply.decision.clone(),
+            Some(reply.catalyst_used),
+            Some(reply.probability),
+        ),
+        Outcome::BadOutput(_) => (
+            "bad_output".to_string(),
+            None,
+            llm_probability(deps.conn, stored.id)?,
+        ),
+    };
+    row.probability = probability;
+    row.detail = json!({
+        "dossier_id": dossier_id, "decision": decision, "catalyst_used": catalyst_used,
+        "limit_shown_c": limit_c, "min_probability": min_probability,
+    });
+    if let Outcome::BadOutput(why) = &stored.outcome {
+        row.detail["bad_output"] = json!(why);
+    }
+
+    if let Some(why) = shadow {
+        // Sampled R5 failure: what the policy would have done had R5 passed, and never a fill.
+        let shadow_decision = match policy::decide(policy, Ok(()), Some(&stored.verdict), limit_c) {
+            Ok(()) => json!({"shadow_decision": "shadow_buy"}),
+            Err(reason) => {
+                json!({"shadow_decision": "shadow_no_buy", "shadow_reason": reason.as_string()})
+            }
+        };
+        return Ok(row.no_buy(format!("prefilter:{why}"), shadow_decision));
+    }
+
+    // The decision itself is taken on a fresh snapshot after the call.
+    let markets = fetch_markets(deps, ctx.tickers).await?;
+    let Some(m) = markets.get(&best.ticker) else {
+        return Ok(row.no_buy("market_unavailable", json!({"ticker": best.ticker})));
+    };
+    let mut v = view(cand, best, m, ctx.now());
+    row.seen(v.prefilter, v.side_mid_c);
+    let review_s = ctx.now() - before;
+    row.detail["review_s"] = json!(review_s);
+    if let Some(mut why) = v.stale.take() {
+        why["review_s"] = json!(review_s);
+        return Ok(row.no_buy("stale", why));
+    }
+    let limit = v.side_mid_c.map(policy::limit_maker_c).unwrap_or(99);
+    match policy::decide(policy, v.prefilter, Some(&stored.verdict), limit) {
+        Ok(()) => open_fills(deps, cand, row, &best.ticker, &markets, ctx.now_fn).await,
+        Err(reason) => Ok(row.no_buy(reason.as_string(), json!({}))),
+    }
+}
+
+/// Add `extra`'s keys to the object `into` (a non-object `extra` goes under `refusal`).
+fn merge_detail(into: &mut Value, extra: Value) {
+    match (into.as_object_mut(), extra) {
+        (Some(m), Value::Object(r)) => m.extend(r),
+        (Some(m), other) => {
+            m.insert("refusal".into(), other);
+        }
+        (None, _) => {}
+    }
+}
+
+/// Buy `ticker` for `row.policy` with both shadow fills, and finish the row: the maker order first (a resting
+/// order at the maker limit for the fixed-risk size; refused for exposure -> `no_buy` / `paper_event_exposure`
+/// and no taker attempt), then the taker fill (a book walk to the taker limit; refused -> the buy stands as
+/// `taker_refused:<why>` with the book detail and no `trade_id`).
+async fn open_fills(
     deps: &Deps<'_>,
     cand: &Candidate,
     mut row: Row,
@@ -536,38 +835,48 @@ async fn open_trade(
     now_fn: &dyn Fn() -> i64,
 ) -> Result<Row> {
     row.ticker = Some(ticker.to_string());
-    // A retried candidate whose earlier attempt opened this policy's trade but did not record the row: the
-    // trade stands, the book is not touched again.
-    let existing: Option<i64> = deps
+    let policy = row.policy;
+    // A retried candidate whose earlier attempt opened this policy's taker trade but did not record the row:
+    // the trade stands, the book is not touched again (the maker order is the one placed then).
+    let existing_trade: Option<i64> = deps
         .conn
         .query_row(
             "SELECT id FROM paper_trades WHERE candidate_id = ?1 AND policy = ?2 AND fill_kind = 'taker'
              ORDER BY id LIMIT 1",
-            params![cand.id, row.policy.as_str()],
+            params![cand.id, policy.as_str()],
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(trade_id) = existing {
-        return Ok(row.bought(trade_id, json!({"reused_trade": true})));
+    if let Some(trade_id) = existing_trade {
+        let existing_order: Option<i64> = deps
+            .conn
+            .query_row(
+                "SELECT id FROM maker_orders WHERE candidate_id = ?1 AND policy = ?2",
+                params![cand.id, policy.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let detail = json!({"reused_trade": true, "maker_order_id": existing_order});
+        return Ok(row.bought(trade_id, detail));
     }
-    let Some(side_mid) = markets
-        .get(ticker)
-        .and_then(current_mid)
-        .map(|mid| policy::side_price(cand.direction, mid))
-    else {
+    let Some(m) = markets.get(ticker) else {
+        return Ok(row.no_buy("no_price", json!({"ticker": ticker})));
+    };
+    let Some(side_mid) = current_mid(m).map(|mid| policy::side_price(cand.direction, mid)) else {
         return Ok(row.no_buy("no_price", json!({"ticker": ticker})));
     };
     row.side_mid_c = Some(side_mid);
-    let target = policy::fixed_risk_contracts(side_mid);
-    let max_price_c = policy::limit_taker_c(side_mid);
-    row.limit_c = Some(policy::limit_maker_c(side_mid));
-    row.size = Some(target);
-    let detail = json!({"fill": "taker", "limit_taker_c": max_price_c,
-                        "max_open_per_event": policy::MAX_OPEN_PER_EVENT});
-    if target == 0 {
+    let size = policy::fixed_risk_contracts(side_mid);
+    let limit_maker = policy::limit_maker_c(side_mid);
+    let limit_taker = policy::limit_taker_c(side_mid);
+    row.limit_c = Some(limit_maker);
+    row.size = Some(size);
+    let mut detail = json!({"limit_taker_c": limit_taker, "size": size,
+                            "max_open_per_event": policy::MAX_OPEN_PER_EVENT});
+    if size == 0 {
         return Ok(row.no_buy("size_too_small", detail));
     }
-    // No paper trade outside the run window (an investigation can start just before the run ends).
+    // No paper position outside the run window (an investigation can start just before the run ends).
     let now = now_fn();
     if !matches!(
         crate::run::phase(deps.conn, now)?,
@@ -575,13 +884,37 @@ async fn open_trade(
     ) {
         return Ok(row.no_buy("run_ended", detail));
     }
+
+    let order = maker::PlaceRequest {
+        policy,
+        candidate_id: cand.id,
+        event_ticker: &cand.event_ticker,
+        ticker,
+        series_ticker: &m.series_ticker,
+        side: cand.direction,
+        limit_c: limit_maker,
+        size,
+        close_ts: m.close_ts,
+        now,
+    };
+    match maker::place(deps.conn, deps.log, &order)? {
+        PlaceOutcome::Placed(order_id) => detail["maker_order_id"] = json!(order_id),
+        PlaceOutcome::Refused {
+            why,
+            detail: refusal,
+        } => {
+            merge_detail(&mut detail, refusal);
+            return Ok(row.no_buy(format!("paper_{why}"), detail));
+        }
+    }
+
     let request = paper::OpenRequest {
-        policy: row.policy,
+        policy,
         candidate_id: cand.id,
         ticker,
         side: cand.direction,
-        target,
-        max_price_c,
+        target: size,
+        max_price_c: limit_taker,
         max_open_per_event: policy::MAX_OPEN_PER_EVENT,
         min_contracts: policy::MIN_CONTRACTS,
         now,
@@ -593,16 +926,9 @@ async fn open_trade(
             detail: refusal,
         } => {
             // The refusal's own detail (for a book refusal: best ask, depth under the limit, top levels, raw
-            // book path) is merged into what the row stores; a non-object detail goes under `refusal`.
-            let mut merged = detail;
-            match (merged.as_object_mut(), refusal) {
-                (Some(m), Value::Object(r)) => m.extend(r),
-                (Some(m), other) => {
-                    m.insert("refusal".into(), other);
-                }
-                (None, _) => {}
-            }
-            Ok(row.no_buy(format!("paper_{why}"), merged))
+            // book path) is kept beside the fill detail; the maker order rests.
+            merge_detail(&mut detail, refusal);
+            Ok(row.bought_maker_only(why, detail))
         }
     }
 }
