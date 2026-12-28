@@ -774,9 +774,9 @@ async fn existing_trade_is_not_filled_again() {
 }
 
 /// Spec section 10, steady state: a move that keeps scoring (the same event and direction three times over three
-/// minutes) is one candidate with its label passes and one decision row per policy.
+/// minutes) is one candidate with its label pass and one decision row per policy.
 #[tokio::test]
-async fn a_repeating_move_is_one_candidate_three_labels_three_decisions() {
+async fn a_repeating_move_is_one_candidate_one_label_three_decisions() {
     use informed_pit::candidates::{on_score, Outcome};
     use informed_pit::features::OrderFlow;
     use informed_pit::kalshi::Side;
@@ -834,7 +834,7 @@ async fn a_repeating_move_is_one_candidate_three_labels_three_decisions() {
             &fx.conn,
             "SELECT COUNT(*) FROM labels WHERE candidate_id = 1"
         ),
-        3
+        1
     );
 
     mount_markets(&fx, Some((54.0, 58.0))).await;
@@ -851,6 +851,6 @@ async fn a_repeating_move_is_one_candidate_three_labels_three_decisions() {
         ),
         3
     );
-    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM labels"), 3);
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM labels"), 1);
     assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM candidates"), 1);
 }
