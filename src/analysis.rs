@@ -4,9 +4,12 @@
 //! the JSON from [`build`]:
 //!
 //! - `funnel`: `candidates` created in the run window, how many are `decided`, how many passed Q0's
-//!   prefilter, and `buys` (paper trades opened) per policy.
-//! - `policies`: per policy its [`run::Verdict`] (`verdict`) plus `win_rate`, `avg_win_c` and `avg_loss_c`
-//!   over its settled, non-void trades (`null` with none).
+//!   prefilter (R5), how many real `dossiers` were built, and `buys` per policy: `buys` (policy rows with
+//!   decision `buy`), `maker` and `taker` (paper trades of each fill kind) and `maker_unfilled` (maker orders
+//!   that expired or closed unfilled).
+//! - `policies`: keyed `"Q0 maker"`, `"Q0 taker"`, ... `"Q2 taker"`: that policy and fill kind's
+//!   [`run::Verdict`] (`verdict`) plus `win_rate`, `avg_win_c` and `avg_loss_c` over its settled, non-void
+//!   trades (`null` with none).
 //! - `counterfactual`: what buying every candidate would have made. Each run-window candidate's best member
 //!   (highest `score_json.total`) gives the price: [`COUNTERFACTUAL_CONTRACTS`] contracts on the candidate's
 //!   direction at the member's `to_c` (yes) or `100 - to_c` (no), no slippage, [`kalshi::taker_fee_cents`] at
@@ -15,9 +18,26 @@
 //!   `by_policy_decision` (`Q0 buy`, `Q0 no_buy`, ... `Q2 no_buy`), `by_direction`, `by_series_tag`,
 //!   `by_side_price` ([`SIDE_PRICE_BANDS`]), `by_max_print` ([`MAX_PRINT_BANDS`]) and `by_label`; `all` is the
 //!   one overall row.
+//! - `dossier`: the counterfactual bucketed by what the candidate's dossier said (candidates without a
+//!   dossier are in no bucket): `by_catalyst` (`catalyst_before_close` / `no_catalyst`), `by_expectation`
+//!   (`favours_move` / `against_move` / `silent`) and `by_already_explained` (`already_explained` /
+//!   `not_explained`).
+//! - `agreement`: over run-window candidates on which Q1 and Q2 both reached a model decision
+//!   (`llm_decision_id` set on both policy rows): `n`, `agree` (same `buy` / `no_buy` call), `rate`,
+//!   `q1_only_buys` (Q1 buy, Q2 not) and `q2_only_buys`.
+//! - `selection`: per LLM policy (`Q1`, `Q2`), the counterfactual c/contract of the resolved candidates it
+//!   bought (`n`, `policy_c_per_contract`) against the counterfactual c/contract of every resolved candidate
+//!   Q0 bought (`q0_n`, `q0_c_per_contract`: the pool the policy chose from, since Q0 buys on R5 alone) and
+//!   `diff_c`, the selection value. (A comparison on the same candidates would be the same number twice:
+//!   both policies pay the same mid, so the pool is the baseline.)
+//! - `maker_fills`: maker orders of run-window candidates: `orders`, `resolved` (not pending), `filled`
+//!   (`filled` or `partial`), `unfilled`, `pending`, `fill_rate` (filled / resolved), `by_band` (the same per
+//!   limit-price band, [`SIDE_PRICE_BANDS`]) and `by_time_to_fill` (filled orders by the time from placement
+//!   to the filling print: `<15 min`, `15-60`, `60-240`; then `unfilled`).
 //! - `labels`: candidate counts by derived label (every run-window candidate, resolved or not).
-//! - `slippage`: per policy, settled trades of resolved candidates: actual `pnl_c` against the counterfactual
-//!   `pnl_c` of the same candidates, and `avg_slip_c`, the mean of `avg_price_c` minus the candidate's side price.
+//! - `slippage`: keyed like `policies`, settled trades of resolved candidates: actual `pnl_c` against the
+//!   counterfactual `pnl_c` of the same candidates, and `avg_slip_c`, the mean of `avg_price_c` minus the
+//!   candidate's side price.
 //! - `unresolved`, `fetch` (whether Kalshi was asked) and `fetch_errors` (lookups that failed this time).
 //!
 //! **Results cache.** A market's result is read from `kv` key `result:<ticker>`. When it is missing and
@@ -44,6 +64,16 @@ pub const SIDE_PRICE_BANDS: [(i64, i64); 5] = [(0, 40), (40, 60), (60, 75), (75,
 
 /// Biggest-single-print buckets `[lo, hi)` in contracts; `i64::MAX` is open-ended.
 pub const MAX_PRINT_BANDS: [(i64, i64); 4] = [(0, 50), (50, 200), (200, 1000), (1000, i64::MAX)];
+
+/// Time-to-fill buckets `(name, lo, hi)` in seconds `[lo, hi)` for filled maker orders (then `unfilled`).
+pub const TIME_TO_FILL_BUCKETS: [(&str, i64, i64); 3] = [
+    ("<15 min", 0, 900),
+    ("15-60", 900, 3600),
+    ("60-240", 3600, i64::MAX),
+];
+
+/// The dossier's `public_expectation` values, in table order.
+const EXPECTATIONS: [&str; 3] = ["favours_move", "against_move", "silent"];
 
 /// The derived labels, in the order the tables list them.
 const LABELS: [Label; 5] = [
@@ -123,6 +153,24 @@ fn band_name((lo, hi): (i64, i64)) -> String {
 
 fn band_names(bands: &[(i64, i64)]) -> Vec<String> {
     bands.iter().map(|b| band_name(*b)).collect()
+}
+
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+/// `"Q0 maker"`, the key of the per-policy, per-kind tables.
+fn kind_key(policy: Policy, kind: FillKind) -> String {
+    format!("{} {}", policy.as_str(), kind.as_str())
+}
+
+/// A fraction rounded to four places, kept a float (so `1.0` stays `1.0`).
+fn frac(num: f64, den: f64) -> Value {
+    if den == 0.0 {
+        Value::Null
+    } else {
+        Value::from((num / den * 1e4).round() / 1e4)
+    }
 }
 
 fn band_of(v: f64, bands: &[(i64, i64)]) -> Vec<String> {
@@ -272,19 +320,42 @@ fn count(conn: &Connection, sql: &str, start: i64, end: i64) -> rusqlite::Result
 
 fn funnel(conn: &Connection, start: i64, end: i64) -> Result<Value> {
     let in_window = "c.created_ts >= ?1 AND c.created_ts < ?2";
+    let per_policy = |sql: &str, policy: Policy| -> rusqlite::Result<i64> {
+        conn.query_row(sql, params![start, end, policy.as_str()], |r| r.get(0))
+    };
     let mut buys = Map::new();
     for p in Policy::ALL {
-        buys.insert(p.as_str().to_string(), json!(0));
-    }
-    let mut stmt = conn.prepare(&format!(
-        "SELECT t.policy, COUNT(*) FROM paper_trades t JOIN candidates c ON c.id = t.candidate_id
-         WHERE {in_window} GROUP BY t.policy"
-    ))?;
-    for row in stmt.query_map([start, end], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })? {
-        let (policy, n) = row?;
-        buys.insert(policy, json!(n));
+        let trades = |kind: FillKind| {
+            per_policy(
+                &format!(
+                    "SELECT COUNT(*) FROM paper_trades t JOIN candidates c ON c.id = t.candidate_id
+                     WHERE {in_window} AND t.policy = ?3 AND t.fill_kind = '{}'",
+                    kind.as_str()
+                ),
+                p,
+            )
+        };
+        buys.insert(
+            p.as_str().to_string(),
+            json!({
+                "buys": per_policy(
+                    &format!(
+                        "SELECT COUNT(*) FROM policy_decisions d JOIN candidates c ON c.id = d.candidate_id
+                         WHERE {in_window} AND d.policy = ?3 AND d.decision = 'buy'"
+                    ),
+                    p,
+                )?,
+                "maker": trades(FillKind::Maker)?,
+                "taker": trades(FillKind::Taker)?,
+                "maker_unfilled": per_policy(
+                    &format!(
+                        "SELECT COUNT(*) FROM maker_orders o JOIN candidates c ON c.id = o.candidate_id
+                         WHERE {in_window} AND o.policy = ?3 AND o.status = 'unfilled'"
+                    ),
+                    p,
+                )?,
+            }),
+        );
     }
     Ok(json!({
         "candidates": count(conn, &format!("SELECT COUNT(*) FROM candidates c WHERE {in_window}"), start, end)?,
@@ -299,20 +370,27 @@ fn funnel(conn: &Connection, start: i64, end: i64) -> Result<Value> {
             start,
             end,
         )?,
+        "dossiers": count(
+            conn,
+            &format!(
+                "SELECT COUNT(*) FROM dossiers d JOIN candidates c ON c.id = d.candidate_id
+                 WHERE {in_window} AND d.sampled = 0"
+            ),
+            start,
+            end,
+        )?,
         "buys": buys,
     }))
 }
 
 fn policies(conn: &Connection, now: i64) -> Result<Value> {
-    let verdicts = run::load_verdicts(conn, now)?;
+    let verdicts = run::load_verdicts_by_kind(conn, now)?;
     let mut out = Map::new();
-    for (policy, verdict) in verdicts {
-        // Maker fills, the kind the verdict is on (Task 9 keys this table by policy and fill kind).
-        let settled: Vec<_> =
-            run::settled_trades(conn, Some(policy), Some(FillKind::Maker), i64::MAX)?
-                .into_iter()
-                .filter(|t| !t.void)
-                .collect();
+    for ((policy, kind), verdict) in verdicts {
+        let settled: Vec<_> = run::settled_trades(conn, Some(policy), Some(kind), i64::MAX)?
+            .into_iter()
+            .filter(|t| !t.void)
+            .collect();
         let wins: Vec<f64> = settled
             .iter()
             .filter(|t| t.pnl_c > 0)
@@ -326,7 +404,7 @@ fn policies(conn: &Connection, now: i64) -> Result<Value> {
         let mean =
             |v: &[f64]| (!v.is_empty()).then(|| num(v.iter().sum::<f64>() / v.len() as f64, 2));
         out.insert(
-            policy.as_str().to_string(),
+            kind_key(policy, kind),
             json!({
                 "verdict": verdict,
                 "win_rate": (!settled.is_empty()).then(|| num(wins.len() as f64 / settled.len() as f64, 4)),
@@ -338,7 +416,7 @@ fn policies(conn: &Connection, now: i64) -> Result<Value> {
     Ok(Value::Object(out))
 }
 
-/// Actual settled P&L against the counterfactual of the same candidates, per policy.
+/// Actual settled P&L against the counterfactual of the same candidates, per policy and fill kind.
 fn slippage(conn: &Connection, cfs: &BTreeMap<i64, &Cf>) -> Result<Value> {
     #[derive(Default)]
     struct Acc {
@@ -349,10 +427,10 @@ fn slippage(conn: &Connection, cfs: &BTreeMap<i64, &Cf>) -> Result<Value> {
     }
     let mut acc: BTreeMap<String, Acc> = Policy::ALL
         .iter()
-        .map(|p| (p.as_str().to_string(), Acc::default()))
+        .flat_map(|p| FillKind::ALL.map(|k| (kind_key(*p, k), Acc::default())))
         .collect();
     let mut stmt = conn.prepare(
-        "SELECT t.policy, t.candidate_id, t.avg_price_c, s.pnl_c FROM paper_trades t
+        "SELECT t.policy || ' ' || t.fill_kind, t.candidate_id, t.avg_price_c, s.pnl_c FROM paper_trades t
          JOIN settlements s ON s.trade_id = t.id WHERE s.result IN ('yes', 'no') ORDER BY t.id",
     )?;
     let rows = stmt
@@ -365,11 +443,11 @@ fn slippage(conn: &Connection, cfs: &BTreeMap<i64, &Cf>) -> Result<Value> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (policy, candidate_id, avg_price_c, pnl_c) in rows {
+    for (key, candidate_id, avg_price_c, pnl_c) in rows {
         let Some(cf) = cfs.get(&candidate_id) else {
             continue;
         };
-        let a = acc.entry(policy).or_default();
+        let a = acc.entry(key).or_default();
         a.n += 1;
         a.actual += pnl_c;
         a.counterfactual += cf.pnl_c;
@@ -402,6 +480,218 @@ fn decisions_of(
     )?;
     let rows = stmt.query_map([candidate_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     rows.collect()
+}
+
+/// What a candidate's dossier said (the fields the cross-tabs bucket on).
+struct DossierInfo {
+    already_explained: bool,
+    catalyst_before_close: bool,
+    expectation: String,
+}
+
+fn load_dossiers(
+    conn: &Connection,
+    start: i64,
+    end: i64,
+) -> rusqlite::Result<BTreeMap<i64, DossierInfo>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.candidate_id, d.already_explained, d.catalyst_before_close, d.public_expectation
+         FROM dossiers d JOIN candidates c ON c.id = d.candidate_id
+         WHERE c.created_ts >= ?1 AND c.created_ts < ?2",
+    )?;
+    let rows = stmt.query_map([start, end], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            DossierInfo {
+                already_explained: r.get::<_, i64>(1)? == 1,
+                catalyst_before_close: r.get::<_, i64>(2)? == 1,
+                expectation: r.get(3)?,
+            },
+        ))
+    })?;
+    rows.collect()
+}
+
+/// The counterfactual bucketed by the dossier's answers (candidates without a dossier fall in no bucket).
+fn dossier_tables(cfs: &[Cf], infos: &BTreeMap<i64, DossierInfo>) -> Value {
+    let pick = |c: &Cf, f: &dyn Fn(&DossierInfo) -> String| -> Vec<String> {
+        infos.get(&c.id).map(|d| vec![f(d)]).unwrap_or_default()
+    };
+    let yes_no = |flag: bool, yes: &str, no: &str| if flag { yes } else { no }.to_string();
+    json!({
+        "by_catalyst": grouped(cfs, &names(&["catalyst_before_close", "no_catalyst"]), |c| {
+            pick(c, &|d: &DossierInfo| yes_no(d.catalyst_before_close, "catalyst_before_close", "no_catalyst"))
+        }),
+        "by_expectation": grouped(cfs, &names(&EXPECTATIONS), |c| {
+            pick(c, &|d: &DossierInfo| d.expectation.clone())
+        }),
+        "by_already_explained": grouped(cfs, &names(&["already_explained", "not_explained"]), |c| {
+            pick(c, &|d: &DossierInfo| yes_no(d.already_explained, "already_explained", "not_explained"))
+        }),
+    })
+}
+
+/// Q1 against Q2 on the run-window candidates where both reached a model decision.
+fn agreement(conn: &Connection, start: i64, end: i64) -> rusqlite::Result<Value> {
+    let mut stmt = conn.prepare(
+        "SELECT q1.decision, q2.decision FROM candidates c
+         JOIN policy_decisions q1 ON q1.candidate_id = c.id AND q1.policy = 'Q1' AND q1.llm_decision_id IS NOT NULL
+         JOIN policy_decisions q2 ON q2.candidate_id = c.id AND q2.policy = 'Q2' AND q2.llm_decision_id IS NOT NULL
+         WHERE c.created_ts >= ?1 AND c.created_ts < ?2",
+    )?;
+    let pairs = stmt
+        .query_map([start, end], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let n = pairs.len();
+    let agree = pairs.iter().filter(|(a, b)| a == b).count();
+    let only = |first: bool| {
+        pairs
+            .iter()
+            .filter(|(a, b)| {
+                if first {
+                    a == "buy" && b != "buy"
+                } else {
+                    b == "buy" && a != "buy"
+                }
+            })
+            .count()
+    };
+    Ok(json!({
+        "n": n,
+        "agree": agree,
+        "rate": frac(agree as f64, n as f64),
+        "q1_only_buys": only(true),
+        "q2_only_buys": only(false),
+    }))
+}
+
+/// Per LLM policy, the counterfactual c/contract of what it bought against Q0's pool (see the module docs).
+fn selection(cfs: &[Cf]) -> Value {
+    let bought = |c: &&Cf, p: Policy| c.decisions.get(p.as_str()).is_some_and(|d| d == "buy");
+    let per_contract = |items: &[&Cf]| {
+        (!items.is_empty()).then(|| {
+            items.iter().map(|c| c.pnl_c).sum::<f64>()
+                / (COUNTERFACTUAL_CONTRACTS as f64 * items.len() as f64)
+        })
+    };
+    let q0: Vec<&Cf> = cfs.iter().filter(|c| bought(c, Policy::Q0)).collect();
+    let q0_pc = per_contract(&q0);
+    let mut out = Map::new();
+    for p in Policy::ALL.into_iter().filter(|p| p.uses_llm()) {
+        let mine: Vec<&Cf> = cfs.iter().filter(|c| bought(c, p)).collect();
+        let pc = per_contract(&mine);
+        out.insert(
+            p.as_str().to_string(),
+            json!({
+                "n": mine.len(),
+                "policy_c_per_contract": pc.map(|x| num(x, 2)),
+                "q0_n": q0.len(),
+                "q0_c_per_contract": q0_pc.map(|x| num(x, 2)),
+                "diff_c": pc.zip(q0_pc).map(|(a, b)| num(a - b, 2)),
+            }),
+        );
+    }
+    Value::Object(out)
+}
+
+/// Maker orders of run-window candidates: fill rate overall, by limit-price band and by time to fill.
+fn maker_fills(conn: &Connection, start: i64, end: i64) -> rusqlite::Result<Value> {
+    #[derive(Default)]
+    struct Tally {
+        orders: usize,
+        resolved: usize,
+        filled: usize,
+        unfilled: usize,
+    }
+    impl Tally {
+        fn add(&mut self, status: &str) {
+            self.orders += 1;
+            match status {
+                "filled" | "partial" => {
+                    self.resolved += 1;
+                    self.filled += 1;
+                }
+                "unfilled" => {
+                    self.resolved += 1;
+                    self.unfilled += 1;
+                }
+                _ => {}
+            }
+        }
+        fn json(&self, bucket: Option<&str>) -> Value {
+            let mut m = Map::new();
+            if let Some(b) = bucket {
+                m.insert("bucket".into(), json!(b));
+            }
+            m.insert("orders".into(), json!(self.orders));
+            m.insert("resolved".into(), json!(self.resolved));
+            m.insert("filled".into(), json!(self.filled));
+            m.insert("unfilled".into(), json!(self.unfilled));
+            m.insert(
+                "fill_rate".into(),
+                frac(self.filled as f64, self.resolved as f64),
+            );
+            Value::Object(m)
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT o.limit_c, o.status, t.opened_ts - o.placed_ts
+         FROM maker_orders o JOIN candidates c ON c.id = o.candidate_id
+         LEFT JOIN paper_trades t ON t.id = o.trade_id
+         WHERE c.created_ts >= ?1 AND c.created_ts < ?2 ORDER BY o.id",
+    )?;
+    let rows = stmt
+        .query_map([start, end], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut all = Tally::default();
+    let mut bands: Vec<(String, Tally)> = band_names(&SIDE_PRICE_BANDS)
+        .into_iter()
+        .map(|b| (b, Tally::default()))
+        .collect();
+    let mut ttf: Vec<usize> = vec![0; TIME_TO_FILL_BUCKETS.len()];
+    for (limit_c, status, fill_s) in &rows {
+        all.add(status);
+        for name in band_of(*limit_c as f64, &SIDE_PRICE_BANDS) {
+            if let Some((_, t)) = bands.iter_mut().find(|(b, _)| *b == name) {
+                t.add(status);
+            }
+        }
+        if let (Some(s), "filled" | "partial") = (fill_s, status.as_str()) {
+            for (i, (_, lo, hi)) in TIME_TO_FILL_BUCKETS.iter().enumerate() {
+                if *s >= *lo && *s < *hi {
+                    ttf[i] += 1;
+                }
+            }
+        }
+    }
+    let mut by_time: Vec<Value> = TIME_TO_FILL_BUCKETS
+        .iter()
+        .zip(&ttf)
+        .map(|((name, _, _), n)| json!({"bucket": name, "n": n}))
+        .collect();
+    by_time.push(json!({"bucket": "unfilled", "n": all.unfilled}));
+    let mut out = all.json(None);
+    let o = out.as_object_mut().expect("object");
+    o.insert("pending".into(), json!(all.orders - all.resolved));
+    o.insert(
+        "by_band".into(),
+        Value::Array(
+            bands
+                .iter()
+                .map(|(b, t)| t.json(Some(b.as_str())))
+                .collect(),
+        ),
+    );
+    o.insert("by_time_to_fill".into(), Value::Array(by_time));
+    Ok(out)
 }
 
 /// The analysis as one JSON object (see the module docs). With `fetch` on, missing results are requested from
@@ -476,10 +766,15 @@ pub async fn build(
         "by_label": grouped(&cfs, &label_names, |c| vec![c.label.to_string()]),
     });
     let by_id: BTreeMap<i64, &Cf> = cfs.iter().map(|c| (c.id, c)).collect();
+    let dossiers = load_dossiers(conn, start, end)?;
     Ok(json!({
         "funnel": funnel(conn, start, end)?,
         "policies": policies(conn, now)?,
         "counterfactual": counterfactual,
+        "dossier": dossier_tables(&cfs, &dossiers),
+        "agreement": agreement(conn, start, end)?,
+        "selection": selection(&cfs),
+        "maker_fills": maker_fills(conn, start, end)?,
         "labels": label_counts,
         "slippage": slippage(conn, &by_id)?,
         "unresolved": unresolved,
@@ -569,35 +864,65 @@ fn rows_of(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
+/// The six `"Q0 maker"` .. `"Q2 taker"` keys, in table order.
+fn kind_keys() -> Vec<String> {
+    Policy::ALL
+        .iter()
+        .flat_map(|p| FillKind::ALL.map(|k| kind_key(*p, k)))
+        .collect()
+}
+
 /// The analysis as readable text: a header per section (`FUNNEL`, `POLICIES`, `COUNTERFACTUAL (25 contracts at
-/// the candidate price)`, `LABELS`, `SLIPPAGE`), aligned columns, then the unresolved count and the fetch mode.
+/// the candidate price)`, `DOSSIER`, `AGREEMENT`, `SELECTION`, `MAKER FILLS`, `LABELS`, `SLIPPAGE`), aligned
+/// columns, then the unresolved count and the fetch mode.
 pub fn text(v: &Value) -> String {
     let mut out = String::new();
 
     out.push_str("FUNNEL\n");
     let f = &v["funnel"];
-    let mut headers = vec!["candidates", "decided", "prefilter_passed"];
-    let policy_headers: Vec<String> = Policy::ALL
-        .iter()
-        .map(|p| format!("{} buys", p.as_str()))
-        .collect();
-    headers.extend(policy_headers.iter().map(String::as_str));
-    let mut row = vec![
-        cell(&f["candidates"]),
-        cell(&f["decided"]),
-        cell(&f["prefilter_passed"]),
-    ];
-    row.extend(Policy::ALL.iter().map(|p| cell(&f["buys"][p.as_str()])));
-    table(&mut out, &headers, &[row]);
-
-    out.push_str("\nPOLICIES\n");
+    table(
+        &mut out,
+        &["candidates", "decided", "prefilter_passed", "dossiers"],
+        &[vec![
+            cell(&f["candidates"]),
+            cell(&f["decided"]),
+            cell(&f["prefilter_passed"]),
+            cell(&f["dossiers"]),
+        ]],
+    );
     let rows: Vec<Vec<String>> = Policy::ALL
         .iter()
         .map(|p| {
-            let pv = &v["policies"][p.as_str()];
-            let vd = &pv["verdict"];
+            let b = &f["buys"][p.as_str()];
             vec![
                 p.as_str().to_string(),
+                cell(&b["buys"]),
+                cell(&b["maker"]),
+                cell(&b["taker"]),
+                cell(&b["maker_unfilled"]),
+            ]
+        })
+        .collect();
+    table(
+        &mut out,
+        &[
+            "policy",
+            "buys",
+            "maker_fills",
+            "taker_fills",
+            "maker_unfilled",
+        ],
+        &rows,
+    );
+
+    out.push_str("\nPOLICIES\n");
+    let rows: Vec<Vec<String>> = kind_keys()
+        .iter()
+        .map(|key| {
+            let pv = &v["policies"][key.as_str()];
+            let vd = &pv["verdict"];
+            vec![
+                key.clone(),
                 cell(&vd["label"]),
                 cell(&vd["n"]),
                 cell(&vd["voids"]),
@@ -660,6 +985,102 @@ pub fn text(v: &Value) -> String {
         table(&mut out, &BUCKET_HEADERS, &rows);
     }
 
+    out.push_str("\nDOSSIER (counterfactual by what the dossier said)\n");
+    let d = &v["dossier"];
+    for (key, title) in [
+        ("by_catalyst", "by catalyst before close"),
+        ("by_expectation", "by public expectation"),
+        ("by_already_explained", "by already explained"),
+    ] {
+        out.push_str(&format!("  {title}\n"));
+        let rows: Vec<Vec<String>> = rows_of(&d[key]).iter().map(bucket_cells).collect();
+        table(&mut out, &BUCKET_HEADERS, &rows);
+    }
+
+    out.push_str("\nAGREEMENT (Q1 vs Q2 where both reached a model decision)\n");
+    let a = &v["agreement"];
+    table(
+        &mut out,
+        &["n", "agree", "rate", "q1_only_buys", "q2_only_buys"],
+        &[vec![
+            cell(&a["n"]),
+            cell(&a["agree"]),
+            pct(&a["rate"]),
+            cell(&a["q1_only_buys"]),
+            cell(&a["q2_only_buys"]),
+        ]],
+    );
+
+    out.push_str(
+        "\nSELECTION (counterfactual c/contract of the policy's buys against Q0's pool)\n",
+    );
+    let rows: Vec<Vec<String>> = Policy::ALL
+        .iter()
+        .filter(|p| p.uses_llm())
+        .map(|p| {
+            let s = &v["selection"][p.as_str()];
+            vec![
+                p.as_str().to_string(),
+                cell(&s["n"]),
+                dec(&s["policy_c_per_contract"]),
+                cell(&s["q0_n"]),
+                dec(&s["q0_c_per_contract"]),
+                dec(&s["diff_c"]),
+            ]
+        })
+        .collect();
+    table(
+        &mut out,
+        &[
+            "policy",
+            "n",
+            "c/contract",
+            "q0_n",
+            "q0 c/contract",
+            "diff_c",
+        ],
+        &rows,
+    );
+
+    out.push_str("\nMAKER FILLS\n");
+    let m = &v["maker_fills"];
+    out.push_str(&format!(
+        "  {} orders, {} resolved, {} filled, {} unfilled, {} pending, fill rate {}\n",
+        cell(&m["orders"]),
+        cell(&m["resolved"]),
+        cell(&m["filled"]),
+        cell(&m["unfilled"]),
+        cell(&m["pending"]),
+        pct(&m["fill_rate"])
+    ));
+    out.push_str("  by limit price (cents)\n");
+    let rows: Vec<Vec<String>> = rows_of(&m["by_band"])
+        .iter()
+        .map(|r| {
+            vec![
+                cell(&r["bucket"]),
+                cell(&r["orders"]),
+                cell(&r["resolved"]),
+                cell(&r["filled"]),
+                cell(&r["unfilled"]),
+                pct(&r["fill_rate"]),
+            ]
+        })
+        .collect();
+    table(
+        &mut out,
+        &[
+            "bucket", "orders", "resolved", "filled", "unfilled", "fill%",
+        ],
+        &rows,
+    );
+    out.push_str("  by time to fill (minutes)\n");
+    let rows: Vec<Vec<String>> = rows_of(&m["by_time_to_fill"])
+        .iter()
+        .map(|r| vec![cell(&r["bucket"]), cell(&r["n"])])
+        .collect();
+    table(&mut out, &["bucket", "n"], &rows);
+
     out.push_str("\nLABELS\n");
     let rows: Vec<Vec<String>> = rows_of(&cf["by_label"])
         .iter()
@@ -687,12 +1108,12 @@ pub fn text(v: &Value) -> String {
     );
 
     out.push_str("\nSLIPPAGE\n");
-    let rows: Vec<Vec<String>> = Policy::ALL
+    let rows: Vec<Vec<String>> = kind_keys()
         .iter()
-        .map(|p| {
-            let s = &v["slippage"][p.as_str()];
+        .map(|key| {
+            let s = &v["slippage"][key.as_str()];
             vec![
-                p.as_str().to_string(),
+                key.clone(),
                 cell(&s["n"]),
                 cell(&s["actual_pnl_c"]),
                 cell(&s["counterfactual_pnl_c"]),

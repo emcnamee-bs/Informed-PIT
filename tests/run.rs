@@ -242,13 +242,88 @@ fn pdec(
     .unwrap();
 }
 
+/// A `dossiers` row for a candidate (the flags the status feed counts; the rest filled with fixed values).
+fn dossier_row(
+    conn: &Connection,
+    candidate_id: i64,
+    already_explained: i64,
+    catalyst_before_close: i64,
+    expectation: &str,
+    sampled: i64,
+) {
+    conn.execute(
+        "INSERT INTO dossiers (candidate_id, ts, already_explained, catalyst_before_close, catalyst_json,
+                               public_expectation, expectation_basis, market_type, summary, sources_json,
+                               searches_used, sampled)
+         VALUES (?1, ?2, ?3, ?4, CASE WHEN ?4 = 1 THEN '{\"what\":\"vote\",\"when_utc\":null,\"source\":null}' END,
+                 ?5, 'basis', 'scheduled_decision', 'summary',
+                 '{\"explaining\":[{\"url\":\"https://x.test/a\",\"title\":\"A\",\"timing\":\"before\"}],\"expectation\":[]}',
+                 2, ?6)",
+        params![
+            candidate_id,
+            START + 20,
+            already_explained,
+            catalyst_before_close,
+            expectation,
+            sampled
+        ],
+    )
+    .unwrap();
+}
+
+/// A `decisions_llm` row; returns its id.
+fn llm_decision(conn: &Connection, candidate_id: i64, policy: &str, decision: &str) -> i64 {
+    conn.execute(
+        "INSERT INTO decisions_llm (candidate_id, policy, ts, decision, probability, catalyst_used, reason)
+         VALUES (?1, ?2, ?3, ?4, 0.5, 1, 'because')",
+        params![candidate_id, policy, START + 30, decision],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+/// A policy row that reached the model: the `decisions_llm` row and the `policy_decisions` row pointing at it.
+fn llm_pdec(conn: &Connection, candidate_id: i64, policy: &str, decision: &str) {
+    let id = llm_decision(conn, candidate_id, policy, decision);
+    pdec(conn, candidate_id, policy, START + 40, None, decision);
+    conn.execute(
+        "UPDATE policy_decisions SET llm_decision_id = ?1 WHERE candidate_id = ?2 AND policy = ?3",
+        params![id, candidate_id, policy],
+    )
+    .unwrap();
+}
+
+/// A maker order in a given state, inserted directly; returns its id.
+fn maker_order_row(
+    conn: &Connection,
+    candidate_id: i64,
+    policy: &str,
+    event: &str,
+    limit_c: u32,
+    status: &str,
+    placed: i64,
+) -> i64 {
+    conn.execute(
+        "INSERT INTO maker_orders (candidate_id, policy, event_ticker, ticker, series_ticker, side, limit_c, size,
+                                   filled, placed_ts, expires_ts, close_ts, last_checked_ts, status, resolved_ts)
+         VALUES (?1, ?2, ?3, ?3 || '-M', 'KXTEST', 'yes', ?4, 20,
+                 CASE ?5 WHEN 'filled' THEN 20 WHEN 'partial' THEN 7 ELSE 0 END,
+                 ?6, ?6 + 14400, ?6 + 86400, ?6, ?5, CASE WHEN ?5 = 'pending' THEN NULL ELSE ?6 + 3600 END)",
+        params![candidate_id, policy, event, limit_c, status, placed],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
 #[test]
-fn funnel_counts() {
+fn funnel_counts_r5_dossiers_fills_and_refusals() {
     let f = started();
     let c = &f.conn;
     // Before the run: not counted anywhere in the funnel.
     candidate(c, 99, "EV0", "decided", START - DAY);
     pdec(c, 99, "Q0", START - DAY + 10, Some(1), "buy");
+    dossier_row(c, 99, 0, 0, "silent", 0);
+    maker_order_row(c, 99, "Q0", "EV0", 50, "filled", START - DAY + 20);
     // Five decided candidates in the window: Q0's prefilter (R5) passes for 3 of them, Q0 buys one (with its
     // trade), Q1 and Q2 one each.
     for (id, ok) in [(1, 0), (2, 0), (3, 1), (4, 1), (5, 1)] {
@@ -260,31 +335,75 @@ fn funnel_counts() {
     candidate(c, 6, "EV6", "queued", START + 600);
     candidate(c, 7, "EV7", "stale", START + 700);
     candidate(c, 8, "EV8", "failed", START + 800);
+    // Q2 bought candidate 3 but the taker shadow was refused (the maker order rests).
     c.execute(
-        "UPDATE policy_decisions SET decision = 'buy' WHERE candidate_id = 3 AND policy = 'Q2'",
+        "UPDATE policy_decisions SET decision = 'buy', reason = 'taker_refused:no_liquidity'
+         WHERE candidate_id = 3 AND policy = 'Q2'",
         [],
     )
     .unwrap();
     c.execute(
-        "UPDATE policy_decisions SET decision = 'buy' WHERE candidate_id = 4 AND policy = 'Q0'",
+        "UPDATE policy_decisions SET decision = 'buy', reason = 'ok' WHERE candidate_id = 4 AND policy = 'Q0'",
         [],
     )
     .unwrap();
     pdec(c, 1, "Q1", START + 130, None, "buy");
     trade_for(c, "Q0", 4, "EV4", 25, START + 460);
     trade_for(c, "Q1", 1, "EV1", 25, START + 140);
+    // Dossiers: two real ones and a sampled shadow (not counted).
+    dossier_row(c, 3, 0, 1, "favours_move", 0);
+    dossier_row(c, 4, 1, 0, "silent", 0);
+    dossier_row(c, 5, 0, 0, "silent", 1);
+    // Maker orders: one filled, one partial (a fill), one unfilled, one still pending.
+    maker_order_row(c, 4, "Q0", "EV4", 48, "filled", START + 450);
+    maker_order_row(c, 1, "Q1", "EV1", 48, "partial", START + 135);
+    maker_order_row(c, 3, "Q2", "EV3", 48, "unfilled", START + 330);
+    maker_order_row(c, 5, "Q0", "EV5", 48, "pending", START + 530);
 
     let s = status::build(c, &f.settings, START + 3600).unwrap();
-    assert_eq!(
-        s["funnel"],
-        serde_json::json!({"math_pit": 8, "prefilter_passed": 3, "p3_buys": 1})
-    );
+    let expected = serde_json::json!({
+        "math_pit": 8,
+        "prefilter_passed": 3,
+        "r5_passed": 3,
+        "dossiers": 2,
+        "buys": {"Q0": 1, "Q1": 1, "Q2": 1},
+        "maker_fills": 2,
+        "maker_unfilled": 1,
+        "taker_refused": 1
+    });
+    assert_eq!(s["funnel"], expected);
+    assert!(s["funnel"].get("p3_buys").is_none());
     let day = &s["series"]["days"][0];
+    for key in [
+        "math_pit",
+        "prefilter_passed",
+        "r5_passed",
+        "dossiers",
+        "maker_fills",
+        "maker_unfilled",
+        "taker_refused",
+    ] {
+        assert_eq!(day[key], expected[key], "{key}");
+    }
+    assert_eq!(day["buys_by_policy"], expected["buys"]);
+    assert!(day.get("to_sonnet").is_none() && day.get("p3_buys").is_none());
+    // Nothing reached both models: no agreement figure yet.
+    assert!(day["agreement_cum"].is_null());
+    assert!(s["dossier"]["q1_q2_agreement"].is_null());
     assert_eq!(
-        (&day["math_pit"], &day["prefilter_passed"], &day["p3_buys"]),
-        (&Value::from(8), &Value::from(3), &Value::from(1))
+        s["dossier"],
+        serde_json::json!({
+            "already_explained": 1,
+            "catalyst_before_close": 1,
+            "clean": 0,
+            "q1_q2_agreement": Value::Null
+        })
     );
-    assert!(day.get("to_sonnet").is_none() && day.get("paper_buys").is_none());
+    // One pending order on Q0, none on the others.
+    let p = s["policies"].as_array().unwrap();
+    assert_eq!(p[0]["pending_orders"], 1);
+    assert_eq!(p[1]["pending_orders"], 0);
+    assert_eq!(p[2]["pending_orders"], 0);
     assert_eq!(
         s["today"],
         serde_json::json!({
@@ -379,8 +498,12 @@ fn policies_series_sums_per_policy() {
     let t1 = trade_for(c, "Q1", 1, "EV1", 25, START + 300);
     let t2 = trade_for(c, "Q2", 2, "EV2", 10, START + 400);
     trade_for(c, "Q0", 1, "EV1", 5, START + 500); // stays open
+                                                  // Q1's taker shadow of the same buy: settled for much more, but a taker fill is not in the maker series.
+    let t1_taker = trade_kind(c, "Q1", FillKind::Taker, 1, "EV1", 25, START + 300);
     settle(c, t1, 100, START + 3600);
+    settle(c, t1_taker, 999, START + 3600);
     settle(c, t2, -50, START + DAY + 60);
+    maker_order_row(c, 2, "Q2", "EV2", 48, "pending", START + 390);
 
     let s = status::build(c, &f.settings, START + DAY + 600).unwrap();
     let days = s["series"]["days"].as_array().unwrap();
@@ -399,24 +522,110 @@ fn policies_series_sums_per_policy() {
     let p = s["policies"].as_array().unwrap();
     let names: Vec<_> = p.iter().map(|x| x["policy"].as_str().unwrap()).collect();
     assert_eq!(names, ["Q0", "Q1", "Q2"]);
-    let row = |i: usize| {
+    let row = |i: usize, kind: &str| {
+        let k = &p[i][kind];
         (
-            p[i]["settled"].as_i64().unwrap(),
-            p[i]["open"].as_i64().unwrap(),
-            p[i]["voids"].as_i64().unwrap(),
-            p[i]["pnl_c"].as_i64().unwrap(),
+            k["settled"].as_i64().unwrap(),
+            k["open"].as_i64().unwrap(),
+            k["voids"].as_i64().unwrap(),
+            k["pnl_c"].as_i64().unwrap(),
         )
     };
-    assert_eq!(row(0), (0, 1, 0, 0));
-    assert_eq!(row(1), (1, 0, 0, 100));
-    assert_eq!(row(2), (1, 0, 0, -50));
-    assert_eq!(p[1]["verdict"]["pnl_c"], 100);
+    assert_eq!(row(0, "maker"), (0, 1, 0, 0));
+    assert_eq!(row(1, "maker"), (1, 0, 0, 100));
+    assert_eq!(row(2, "maker"), (1, 0, 0, -50));
+    assert_eq!(row(0, "taker"), (0, 0, 0, 0));
+    assert_eq!(row(1, "taker"), (1, 0, 0, 999));
+    assert_eq!(row(2, "taker"), (0, 0, 0, 0));
+    assert_eq!(p[1]["maker"]["verdict"]["pnl_c"], 100);
+    assert_eq!(p[1]["taker"]["verdict"]["pnl_c"], 999);
+    assert_eq!(p[1]["taker"]["verdict"]["n"], 1);
+    assert_eq!(p[2]["pending_orders"], 1);
+    assert_eq!(p[1]["pending_orders"], 0);
     assert_eq!(s["verdicts"]["Q2"]["pnl_c"], -50);
+    assert_eq!(s["verdicts"]["Q1"], p[1]["maker"]["verdict"]);
     assert_eq!(s["verdict"], s["verdicts"]["Q0"]);
-    // Totals stay all-policy.
-    assert_eq!(s["trades"]["settled"], 2);
-    assert_eq!(s["trades"]["pnl_c"], 50);
+    // Totals stay all-policy and all-kind.
+    assert_eq!(s["trades"]["settled"], 3);
+    assert_eq!(s["trades"]["pnl_c"], 1049);
     assert_eq!(s["trades"]["open"], 1);
+}
+
+#[test]
+fn agreement_rate_counts_matching_q1_q2_rows() {
+    let f = started();
+    let c = &f.conn;
+    for id in 1..=5 {
+        candidate(c, id, &format!("EV{id}"), "decided", START + 100 * id);
+        pdec(c, id, "Q0", START + 100 * id + 10, Some(1), "buy");
+    }
+    // 1: both buy (agree). 2: Q1 buy, Q2 no_buy (disagree). 3: Q1 only. 4: both no_buy without a model
+    // decision (R5 failed: not a call either made). 5: Q1 buy, Q2 buy but on day 2.
+    llm_pdec(c, 1, "Q1", "buy");
+    llm_pdec(c, 1, "Q2", "buy");
+    llm_pdec(c, 2, "Q1", "buy");
+    llm_pdec(c, 2, "Q2", "no_buy");
+    llm_pdec(c, 3, "Q1", "buy");
+    pdec(c, 4, "Q1", START + 450, None, "no_buy");
+    pdec(c, 4, "Q2", START + 460, None, "no_buy");
+    c.execute(
+        "UPDATE candidates SET created_ts = ?1 WHERE id = 5",
+        [START + DAY + 100],
+    )
+    .unwrap();
+    llm_pdec(c, 5, "Q1", "no_buy");
+    llm_pdec(c, 5, "Q2", "no_buy");
+    dossier_row(c, 1, 1, 1, "favours_move", 0);
+    dossier_row(c, 2, 0, 1, "against_move", 0);
+    dossier_row(c, 3, 0, 0, "silent", 0);
+
+    let s = status::build(c, &f.settings, START + DAY + 600).unwrap();
+    assert_eq!(s["dossier"]["q1_q2_agreement"], 2.0 / 3.0);
+    assert_eq!(s["dossier"]["already_explained"], 1);
+    assert_eq!(s["dossier"]["catalyst_before_close"], 2);
+    assert_eq!(s["dossier"]["clean"], 1);
+    let days = s["series"]["days"].as_array().unwrap();
+    assert_eq!(days.len(), 2);
+    assert_eq!(days[0]["agreement_cum"], 0.5);
+    assert_eq!(days[1]["agreement_cum"], 2.0 / 3.0);
+    assert_eq!(
+        days[0]["buys_by_policy"],
+        serde_json::json!({"Q0": 4, "Q1": 3, "Q2": 1})
+    );
+    assert_eq!(
+        days[1]["buys_by_policy"],
+        serde_json::json!({"Q0": 1, "Q1": 0, "Q2": 0})
+    );
+    assert_eq!(
+        s["funnel"]["buys"],
+        serde_json::json!({"Q0": 5, "Q1": 3, "Q2": 1})
+    );
+}
+
+#[test]
+fn verdict_json_shape_by_kind() {
+    let f = started();
+    let c = &f.conn;
+    candidate(c, 1, "EV1", "decided", START + 100);
+    let m = trade_kind(c, "Q1", FillKind::Maker, 1, "EV1", 10, START + 200);
+    let t = trade_kind(c, "Q1", FillKind::Taker, 1, "EV1", 12, START + 200);
+    settle(c, m, 100, START + 300);
+    settle(c, t, -40, START + 301);
+    let now = START + 400;
+    let v = status::verdict_json(c, now).unwrap();
+    assert_eq!(keys(&v), set(&["Q0", "Q1", "Q2"]));
+    for p in ["Q0", "Q1", "Q2"] {
+        assert_eq!(keys(&v[p]), set(&["maker", "taker"]), "{p}");
+    }
+    assert_eq!(
+        v["Q1"]["maker"],
+        serde_json::to_value(run::load_verdict(c, Policy::Q1, FillKind::Maker, now).unwrap())
+            .unwrap()
+    );
+    assert_eq!(v["Q1"]["maker"]["pnl_c"], 100);
+    assert_eq!(v["Q1"]["taker"]["pnl_c"], -40);
+    assert_eq!(v["Q0"]["maker"]["label"], "NOT ENOUGH TRADES");
+    assert_eq!(v["Q1"]["taker"]["provisional"], true);
 }
 
 #[test]
@@ -625,6 +834,7 @@ fn status_has_all_keys() {
             "verdict",
             "verdicts",
             "policies",
+            "dossier",
             "labels",
             "search_allowed",
             "spend",
@@ -689,11 +899,28 @@ fn status_has_all_keys() {
     for (row, name) in policies.iter().zip(["Q0", "Q1", "Q2"]) {
         assert_eq!(
             keys(row),
-            set(&["policy", "settled", "open", "voids", "pnl_c", "verdict"])
+            set(&["policy", "pending_orders", "maker", "taker"])
         );
         assert_eq!(row["policy"], name);
-        assert_eq!(keys(&row["verdict"]), verdict_keys);
+        for kind in ["maker", "taker"] {
+            assert_eq!(
+                keys(&row[kind]),
+                set(&["settled", "open", "voids", "pnl_c", "verdict"]),
+                "{name} {kind}"
+            );
+            assert_eq!(keys(&row[kind]["verdict"]), verdict_keys);
+        }
     }
+    assert_eq!(
+        keys(&s["dossier"]),
+        set(&[
+            "already_explained",
+            "catalyst_before_close",
+            "clean",
+            "q1_q2_agreement"
+        ])
+    );
+    assert!(s["dossier"]["q1_q2_agreement"].is_null());
     assert_eq!(
         keys(&s["labels"]),
         set(&[
@@ -720,8 +947,18 @@ fn status_has_all_keys() {
     assert!(s["search_allowed"].is_boolean());
     assert_eq!(
         keys(&s["funnel"]),
-        set(&["math_pit", "prefilter_passed", "p3_buys"])
+        set(&[
+            "math_pit",
+            "prefilter_passed",
+            "r5_passed",
+            "dossiers",
+            "buys",
+            "maker_fills",
+            "maker_unfilled",
+            "taker_refused"
+        ])
     );
+    assert_eq!(keys(&s["funnel"]["buys"]), set(&["Q0", "Q1", "Q2"]));
     assert_eq!(keys(&s["series"]), set(&["days"]));
     assert_eq!(
         keys(&s["series"]["days"][0]),
@@ -729,7 +966,13 @@ fn status_has_all_keys() {
             "date",
             "math_pit",
             "prefilter_passed",
-            "p3_buys",
+            "r5_passed",
+            "dossiers",
+            "maker_fills",
+            "maker_unfilled",
+            "taker_refused",
+            "buys_by_policy",
+            "agreement_cum",
             "pnl_cum_c",
             "pnl_cum_c_by_policy",
             "open_mtm_c",
@@ -745,6 +988,11 @@ fn status_has_all_keys() {
         keys(&s["series"]["days"][0]["pnl_cum_c_by_policy"]),
         set(&["Q0", "Q1", "Q2"])
     );
+    assert_eq!(
+        keys(&s["series"]["days"][0]["buys_by_policy"]),
+        set(&["Q0", "Q1", "Q2"])
+    );
+    assert!(s["series"]["days"][0]["agreement_cum"].is_null());
     assert_eq!(s["phase"], "active");
     assert_eq!(s["day"], 1);
     assert_eq!(s["updated_ts"], START + 600);
@@ -1097,14 +1345,7 @@ fn report_has_every_section() {
     let f = started();
     let c = &f.conn;
     candidate(c, 7, "EV7", "decided", START + 100);
-    c.execute(
-        "INSERT INTO sonnet_reviews (candidate_id, ts, decision, branch, kind, side, ticker, probability,
-                                     explained_by_public_info, searches_used, sources_json, reasoning)
-         VALUES (7, ?1, 'buy', NULL, 'search', 'yes', 'EV7-M', 0.71, 0, 2,
-                 '[{\"url\":\"https://x.test/a\",\"title\":\"A\"}]', 'no public news found')",
-        [START + 200],
-    )
-    .unwrap();
+    dossier_row(c, 7, 0, 1, "favours_move", 0);
     // Decisions inserted out of order: the report lists Q0..Q2.
     for p in ["Q2", "Q0", "Q1"] {
         pdec(c, 7, p, START + 250, (p == "Q0").then_some(1), "no_buy");
@@ -1121,6 +1362,10 @@ fn report_has_every_section() {
         [did],
     )
     .unwrap();
+    llm_decision(c, 7, "Q1", "buy");
+    // Maker orders inserted Q1 before Q0: listed Q0 first.
+    maker_order_row(c, 7, "Q1", "EV7", 48, "pending", START + 260);
+    maker_order_row(c, 7, "Q0", "EV7", 48, "filled", START + 255);
     let t = trade_for(c, "Q0", 7, "EV7", 25, START + 300);
     settle(c, t, 1000, START + DAY);
     for (n, status, explained) in [(1, "ok", 0), (2, "ok", 1), (3, "pending", -1)] {
@@ -1151,18 +1396,35 @@ fn report_has_every_section() {
     assert!(pd[0].get("review_id").is_none());
     assert!(pd[0].as_object().unwrap().contains_key("detail_json"));
 
-    let reviews = trail["reviews"].as_array().unwrap();
-    assert_eq!(reviews.len(), 1);
-    let r = &reviews[0];
-    assert_eq!(r["kind"], "search");
-    assert_eq!(r["decision"], "buy");
-    assert_eq!(r["side"], "yes");
-    assert_eq!(r["ticker"], "EV7-M");
-    assert_eq!(r["probability"], 0.71);
-    assert_eq!(r["explained_by_public_info"], 0);
-    assert_eq!(r["searches_used"], 2);
-    assert_eq!(r["reasoning"], "no public news found");
-    assert_eq!(r["sources"][0]["url"], "https://x.test/a");
+    assert!(trail.get("reviews").is_none());
+    let dossiers = trail["dossier"].as_array().unwrap();
+    assert_eq!(dossiers.len(), 1);
+    let d = &dossiers[0];
+    assert_eq!(d["already_explained"], 0);
+    assert_eq!(d["catalyst_before_close"], 1);
+    assert_eq!(d["public_expectation"], "favours_move");
+    assert_eq!(d["market_type"], "scheduled_decision");
+    assert_eq!(d["searches_used"], 2);
+    assert_eq!(d["sampled"], 0);
+    // The JSON columns come parsed.
+    assert!(d.get("sources_json").is_none() && d.get("catalyst_json").is_none());
+    assert_eq!(d["sources"]["explaining"][0]["url"], "https://x.test/a");
+    assert_eq!(d["catalyst"]["what"], "vote");
+
+    let dl = trail["decisions_llm"].as_array().unwrap();
+    let order: Vec<_> = dl.iter().map(|r| r["policy"].as_str().unwrap()).collect();
+    assert_eq!(order, ["Q1", "Q2"]);
+    assert_eq!(dl[0]["decision"], "buy");
+    assert_eq!(dl[1]["id"], did);
+    assert_eq!(dl[1]["probability"], 0.4);
+    assert_eq!(dl[1]["reason"], "nothing found");
+
+    let mo = trail["maker_orders"].as_array().unwrap();
+    let order: Vec<_> = mo.iter().map(|r| r["policy"].as_str().unwrap()).collect();
+    assert_eq!(order, ["Q0", "Q1"]);
+    assert_eq!(mo[0]["status"], "filled");
+    assert_eq!(mo[1]["status"], "pending");
+    assert_eq!(mo[0]["limit_c"], 48);
 
     assert_eq!(trail["labels"]["passes"].as_array().unwrap().len(), 3);
     assert_eq!(trail["labels"]["derived_label"], "explained_later");
@@ -1175,8 +1437,10 @@ fn report_has_every_section() {
         "candidate",
         "members",
         "searches",
-        "reviews",
+        "dossier",
+        "decisions_llm",
         "policy_decisions",
+        "maker_orders",
         "labels",
         "llm_calls",
         "paper_trades",
@@ -1188,7 +1452,8 @@ fn report_has_every_section() {
     }
     assert!(text.contains("derived_label=explained_later"), "{text}");
     assert!(text.contains("https://x.test/a"), "{text}");
-    for gone in ["phrases", "articles", "haiku", "sonnet_reviews"] {
+    assert!(text.contains("nothing found"), "{text}");
+    for gone in ["phrases", "articles", "haiku", "sonnet_reviews", "reviews"] {
         assert!(!text.contains(&format!("== {gone}")), "{gone}");
     }
     assert!(report::build(c, 999).is_err());
@@ -1251,12 +1516,16 @@ fn paper_buys_bounded_by_run_window() {
     let f = started();
     let c = &f.conn;
     candidate(c, 1, "EV1", "decided", START + 100);
+    pdec(c, 1, "Q0", START + 150, Some(1), "buy");
     trade_for(c, "Q0", 1, "EV1", 25, START + 200);
-    candidate(c, 2, "EV2", "decided", START + 30 * DAY - 60);
-    // Opened after the window closed: not a run buy.
-    trade_for(c, "Q0", 2, "EV2", 25, START + 30 * DAY + 5);
+    // Created after the window closed: its buy is not a run buy.
+    candidate(c, 2, "EV2", "decided", START + 30 * DAY + 5);
+    pdec(c, 2, "Q0", START + 30 * DAY + 10, Some(1), "buy");
+    trade_for(c, "Q0", 2, "EV2", 25, START + 30 * DAY + 20);
     let s = status::build(c, &f.settings, START + 31 * DAY).unwrap();
-    assert_eq!(s["funnel"]["p3_buys"], 1);
+    assert_eq!(s["funnel"]["buys"]["Q0"], 1);
+    assert_eq!(s["funnel"]["math_pit"], 1);
+    assert_eq!(s["today"]["bought_by_policy"]["Q0"], 0);
 }
 
 #[test]
