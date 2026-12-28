@@ -303,12 +303,14 @@ async fn llm_smoke_cmd() -> Result<()> {
         effort: Some("low"),
         search_max_uses: 1,
         deadline_ts: None,
+        timeout: None,
     };
     let haiku_opts = CallOpts {
         tools: vec![web_search_tool(1)],
         effort: None,
         search_max_uses: 1,
         deadline_ts: None,
+        timeout: None,
     };
     for (label, model, max_tokens, opts) in [
         ("search+fetch", Model::Sonnet, 2_000, &sonnet_opts),

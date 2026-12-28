@@ -17,10 +17,113 @@ pub const CANDIDATE_STATUSES: [&str; 5] = ["queued", "investigating", "decided",
 const MIGRATIONS: &[&str] = &[
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
     SCHEMA_V9, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V16,
+    SCHEMA_V17,
 ];
 
 /// The schema version that starts generation 2 (four policies, labels); older databases are run-1 databases.
-const GENERATION_2_VERSION: usize = 14;
+pub const GENERATION_2_FIRST_VERSION: usize = 14;
+/// The schema version that starts generation 3 (three policies Q0..Q2, dossiers, maker orders); databases
+/// between the two are run-2 databases.
+pub const GENERATION_3_FIRST_VERSION: usize = 17;
+
+/// v17: schema generation 3. Only ever applied to an empty generation-2 database or a fresh one ([`migrate`]
+/// refuses a run-2 database that holds candidates). New: `dossiers` (the Haiku research call, one per
+/// candidate), `decisions_llm` (the Q1/Q2 decision replies, `bad_output` kept with the raw reply) and
+/// `maker_orders` (resting-order simulation resolved from the trade tape; `last_trade_id` is the tape cursor,
+/// `close_ts` and `series_ticker` save a market lookup per minute, `event_ticker` serves the exposure count).
+/// `paper_trades` gets `fill_kind` (maker or taker) and `maker_order_id`. `policy_decisions` is recreated (as v14
+/// did) with the Q0..Q2 CHECK, `llm_decision_id` in place of `review_id`, `probability` and `sampled`; the v15
+/// unique index comes back with it. `sonnet_reviews` stays but is never written.
+const SCHEMA_V17: &str = "
+CREATE TABLE dossiers (
+    id                    INTEGER PRIMARY KEY,
+    candidate_id          INTEGER NOT NULL UNIQUE REFERENCES candidates(id),
+    llm_call_id           INTEGER,
+    ts                    INTEGER NOT NULL,
+    already_explained     INTEGER NOT NULL,
+    catalyst_before_close INTEGER NOT NULL,
+    catalyst_json         TEXT,
+    public_expectation    TEXT NOT NULL
+                          CHECK (public_expectation IN ('favours_move','against_move','silent')),
+    expectation_basis     TEXT,
+    market_type           TEXT NOT NULL
+                          CHECK (market_type IN ('data_feed','scheduled_decision','discretionary_event','other')),
+    summary               TEXT,
+    sources_json          TEXT,
+    searches_used         INTEGER NOT NULL DEFAULT 0,
+    raw_path              TEXT,
+    sampled               INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE decisions_llm (
+    id            INTEGER PRIMARY KEY,
+    candidate_id  INTEGER NOT NULL REFERENCES candidates(id),
+    policy        TEXT NOT NULL CHECK (policy IN ('Q1','Q2')),
+    llm_call_id   INTEGER,
+    ts            INTEGER NOT NULL,
+    decision      TEXT NOT NULL CHECK (decision IN ('buy','no_buy','bad_output')),
+    probability   REAL,
+    catalyst_used INTEGER,
+    reason        TEXT,
+    raw_path      TEXT,
+    UNIQUE(candidate_id, policy)
+);
+
+CREATE TABLE maker_orders (
+    id              INTEGER PRIMARY KEY,
+    candidate_id    INTEGER NOT NULL REFERENCES candidates(id),
+    policy          TEXT NOT NULL CHECK (policy IN ('Q0','Q1','Q2')),
+    event_ticker    TEXT NOT NULL,
+    ticker          TEXT NOT NULL,
+    series_ticker   TEXT NOT NULL,
+    side            TEXT NOT NULL CHECK (side IN ('yes','no')),
+    limit_c         INTEGER NOT NULL,
+    size            INTEGER NOT NULL,
+    filled          INTEGER NOT NULL DEFAULT 0,
+    placed_ts       INTEGER NOT NULL,
+    expires_ts      INTEGER NOT NULL,
+    close_ts        INTEGER NOT NULL,
+    last_checked_ts INTEGER NOT NULL,
+    last_trade_id   INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending','filled','partial','unfilled')),
+    reason          TEXT,
+    trade_id        INTEGER REFERENCES paper_trades(id),
+    resolved_ts     INTEGER,
+    UNIQUE(candidate_id, policy)
+);
+CREATE INDEX maker_orders_status ON maker_orders(status, ticker);
+CREATE INDEX maker_orders_policy_event ON maker_orders(policy, event_ticker, status);
+
+ALTER TABLE paper_trades ADD COLUMN fill_kind TEXT NOT NULL DEFAULT 'taker' CHECK (fill_kind IN ('maker','taker'));
+ALTER TABLE paper_trades ADD COLUMN maker_order_id INTEGER;
+
+DROP TABLE policy_decisions;
+CREATE TABLE policy_decisions (
+    id               INTEGER PRIMARY KEY,
+    candidate_id     INTEGER NOT NULL REFERENCES candidates(id),
+    policy           TEXT NOT NULL CHECK (policy IN ('Q0','Q1','Q2')),
+    ts               INTEGER NOT NULL,
+    prefilter_ok     INTEGER,
+    prefilter_reason TEXT,
+    decision         TEXT NOT NULL CHECK (decision IN ('buy','no_buy')),
+    reason           TEXT,
+    side             TEXT,
+    ticker           TEXT,
+    side_mid_c       REAL,
+    limit_c          INTEGER,
+    size             INTEGER,
+    llm_decision_id  INTEGER REFERENCES decisions_llm(id),
+    trade_id         INTEGER REFERENCES paper_trades(id),
+    probability      REAL,
+    sampled          INTEGER NOT NULL DEFAULT 0,
+    detail_json      TEXT
+);
+CREATE INDEX policy_decisions_candidate ON policy_decisions(candidate_id, policy);
+CREATE UNIQUE INDEX policy_decisions_candidate_policy ON policy_decisions(candidate_id, policy);
+
+INSERT OR REPLACE INTO kv (key, value) VALUES ('schema_generation', '3');
+";
 
 /// v16: `labels.timing_model` keeps the model's own timing word; `labels.timing` is computed from
 /// `published_ts` against the move window when the publication time parses.
@@ -34,7 +137,8 @@ const SCHEMA_V15: &str = "
 CREATE UNIQUE INDEX policy_decisions_candidate_policy ON policy_decisions(candidate_id, policy);
 ";
 
-/// v14: schema generation 2 (four paper policies P0..P3 decided per candidate, plus labelling passes). Only ever
+/// v14: schema generation 2 (four paper policies P0..P3 decided per candidate, plus labelling passes; v17
+/// recreates `policy_decisions` for generation 3). Only ever
 /// applied to an empty database ([`migrate`] refuses a run-1 database that holds candidates), so `candidates`,
 /// `candidate_markets`, `paper_trades` and `settlements` are dropped and recreated: `candidates` gets the five
 /// statuses (`decided` replaces every run-1 outcome; the per-policy outcome lives in `policy_decisions`) and the
@@ -554,14 +658,23 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     // IMMEDIATE so two processes opening at once serialize on the version check.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let current: usize = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
-    if current < GENERATION_2_VERSION && has_run_1_candidates(&tx)? {
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-            Some(format!(
-                "refusing to migrate a run-1 database (schema v{current}) to schema generation 2: it holds \
-                 candidates; archive it and start a fresh data dir"
-            )),
-        ));
+    let refused = if current < GENERATION_2_FIRST_VERSION {
+        Some(("run-1", 2))
+    } else if current < GENERATION_3_FIRST_VERSION {
+        Some(("run-2", 3))
+    } else {
+        None
+    };
+    if let Some((run, generation)) = refused {
+        if has_candidates(&tx)? {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(format!(
+                    "refusing to migrate a {run} database (schema v{current}) to schema generation \
+                     {generation}: it holds candidates; archive it and start a fresh data dir"
+                )),
+            ));
+        }
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
         tx.execute_batch(sql)?;
@@ -570,9 +683,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// True when the database predates generation 2 and already has candidate rows (run-1 data the v14 migration
-/// would destroy).
-fn has_run_1_candidates(tx: &Transaction<'_>) -> rusqlite::Result<bool> {
+/// True when the database already has candidate rows (data an earlier generation's migration would destroy:
+/// v14 and v17 both drop tables that hold per-candidate results).
+fn has_candidates(tx: &Transaction<'_>) -> rusqlite::Result<bool> {
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'candidates')",
         [],

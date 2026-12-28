@@ -609,6 +609,7 @@ pub async fn run_due(
             effort: None,
             search_max_uses: searches,
             deadline_ts: None,
+            timeout: None,
         };
         let result = llm
             .tool_json_call(

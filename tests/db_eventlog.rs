@@ -3,7 +3,10 @@ use std::io::Read;
 use informed_pit::db;
 use informed_pit::eventlog::EventLog;
 
-const TABLES: [&str; 22] = [
+const TABLES: [&str; 25] = [
+    "dossiers",
+    "decisions_llm",
+    "maker_orders",
     "universe_runs",
     "markets",
     "snapshots",
@@ -293,18 +296,6 @@ fn v14_schema_has_policy_tables_and_generation_2() {
     assert!(has_column("llm_calls", "search_count"));
     assert!(has_column("llm_calls", "resume_index"));
     assert!(has_column("labels", "timing_model"));
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(version, 16);
-    let generation: String = conn
-        .query_row(
-            "SELECT value FROM kv WHERE key = 'schema_generation'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(generation, "2");
     let idx: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'paper_trades_one_open_per_event'",
@@ -313,6 +304,172 @@ fn v14_schema_has_policy_tables_and_generation_2() {
         )
         .unwrap();
     assert_eq!(idx, 0);
+}
+
+fn has_column(conn: &rusqlite::Connection, table: &str, col: &str) -> bool {
+    let mut stmt = conn
+        .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+        .unwrap();
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    names.iter().any(|n| n == col)
+}
+
+fn user_version(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn schema_generation(conn: &rusqlite::Connection) -> String {
+    conn.query_row(
+        "SELECT value FROM kv WHERE key = 'schema_generation'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn one_candidate(conn: &rusqlite::Connection) {
+    conn.execute(
+        "INSERT INTO candidates (id, event_ticker, direction, move_start_ts, score, status, created_ts, updated_ts)
+         VALUES (1, 'EV', 'yes', 0, 90, 'queued', 0, 0)",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn v17_schema_has_generation_3_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = db::open(&dir.path().join("pit.db")).unwrap();
+    let tables = table_names(&conn);
+    for t in ["dossiers", "decisions_llm", "maker_orders"] {
+        assert!(tables.contains(&t.to_string()), "missing table {t}");
+    }
+    assert!(has_column(&conn, "paper_trades", "fill_kind"));
+    assert!(has_column(&conn, "paper_trades", "maker_order_id"));
+    for col in ["probability", "sampled", "llm_decision_id"] {
+        assert!(has_column(&conn, "policy_decisions", col), "{col}");
+    }
+    assert!(!has_column(&conn, "policy_decisions", "review_id"));
+    assert_eq!(user_version(&conn), 17);
+    assert_eq!(schema_generation(&conn), "3");
+    let unique: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_index_list('policy_decisions')
+             WHERE name = 'policy_decisions_candidate_policy' AND \"unique\" = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unique, 1, "the v15 unique index comes back with the table");
+    // fill_kind defaults to taker and takes only the two kinds.
+    one_candidate(&conn);
+    conn.execute(
+        "INSERT INTO paper_trades (candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c,
+                                   avg_price_c, levels_json, close_ts, opened_ts)
+         VALUES (1, 'Q0', 'EV', 'EV-M', 'yes', 5, 300, 0, 60, '[]', 10, 1)",
+        [],
+    )
+    .unwrap();
+    let kind: String = conn
+        .query_row("SELECT fill_kind FROM paper_trades", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kind, "taker");
+    assert!(conn
+        .execute("UPDATE paper_trades SET fill_kind = 'bogus'", [])
+        .is_err());
+}
+
+#[test]
+fn refuses_a_run_2_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pit.db");
+    {
+        let conn = db::open(&path).unwrap();
+        one_candidate(&conn);
+        conn.execute_batch("PRAGMA user_version = 16;").unwrap();
+    }
+    let err = db::open(&path).unwrap_err();
+    assert!(err.to_string().contains("run-2 database"), "{err}");
+    assert!(!err.to_string().contains("run-1 database"), "{err}");
+}
+
+#[test]
+fn empty_v16_database_migrates_to_v17() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pit.db");
+    {
+        let conn = db::open(&path).unwrap();
+        // Turn it back into a v16 database with no candidates (undo what v17 added), so the v17 migration
+        // runs again on reopen as it would on a real empty generation-2 database.
+        conn.execute_batch(
+            "DROP TABLE dossiers; DROP TABLE decisions_llm; DROP TABLE maker_orders;
+             ALTER TABLE paper_trades DROP COLUMN fill_kind;
+             ALTER TABLE paper_trades DROP COLUMN maker_order_id;
+             UPDATE kv SET value = '2' WHERE key = 'schema_generation';
+             PRAGMA user_version = 16;",
+        )
+        .unwrap();
+        assert_eq!(user_version(&conn), 16);
+    }
+    let conn = db::open(&path).unwrap();
+    assert_eq!(user_version(&conn), 17);
+    assert_eq!(schema_generation(&conn), "3");
+    assert!(table_names(&conn).contains(&"maker_orders".to_string()));
+}
+
+#[test]
+fn policy_check_accepts_q_and_rejects_p() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = db::open(&dir.path().join("pit.db")).unwrap();
+    one_candidate(&conn);
+    let ins = |policy: &str| {
+        conn.execute(
+            "INSERT INTO policy_decisions (candidate_id, policy, ts, decision) VALUES (1, ?1, 0, 'no_buy')",
+            [policy],
+        )
+    };
+    for ok in ["Q0", "Q1", "Q2"] {
+        ins(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    for bad in ["P0", "P1", "P3", "Q3"] {
+        assert!(ins(bad).is_err(), "{bad} must be rejected");
+    }
+    assert!(
+        ins("Q1").is_err(),
+        "one row per candidate and policy (unique index)"
+    );
+    // decisions_llm takes Q1/Q2 and the three decisions; maker_orders takes the three policies.
+    conn.execute(
+        "INSERT INTO decisions_llm (candidate_id, policy, ts, decision) VALUES (1, 'Q1', 0, 'bad_output')",
+        [],
+    )
+    .unwrap();
+    assert!(conn
+        .execute(
+            "INSERT INTO decisions_llm (candidate_id, policy, ts, decision) VALUES (1, 'Q0', 0, 'buy')",
+            [],
+        )
+        .is_err());
+    conn.execute(
+        "INSERT INTO maker_orders (candidate_id, policy, event_ticker, ticker, series_ticker, side, limit_c, size,
+                                   placed_ts, expires_ts, close_ts, last_checked_ts)
+         VALUES (1, 'Q0', 'EV', 'EV-M', 'EV', 'no', 42, 10, 0, 14400, 99999, 0)",
+        [],
+    )
+    .unwrap();
+    let (status, filled, last_trade_id): (String, i64, i64) = conn
+        .query_row(
+            "SELECT status, filled, last_trade_id FROM maker_orders",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((status.as_str(), filled, last_trade_id), ("pending", 0, 0));
 }
 
 #[test]

@@ -578,6 +578,7 @@ pub fn search_call_opts() -> CallOpts {
         effort: Some(EFFORT_V2),
         search_max_uses: SEARCH_MAX_USES,
         deadline_ts: None,
+        timeout: None,
     }
 }
 

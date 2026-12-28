@@ -51,6 +51,8 @@ pub struct CallOpts {
     /// Unix seconds after which no resume (`pause_turn`) and no bad-JSON retry is started: the call ends with
     /// [`LlmError::Deadline`] instead. The first request is always sent. `None` = no deadline.
     pub deadline_ts: Option<i64>,
+    /// Per-request HTTP timeout; `None` = [`REQUEST_TIMEOUT`]. A timed-out request is not retried.
+    pub timeout: Option<Duration>,
 }
 
 /// Input tokens one web search's results are assumed to add to the request (reservation estimate only).
@@ -94,7 +96,7 @@ impl Model {
     pub fn id(self) -> &'static str {
         match self {
             Model::Haiku => "claude-haiku-5-5",
-            Model::Sonnet => "claude-sonnet-5-5",
+            Model::Sonnet => "claude-sonnet-5-6",
         }
     }
 
@@ -298,8 +300,10 @@ pub fn spend_run(conn: &Connection) -> f64 {
 
 /// Request body for one call (no headers, so it is safe to store). Without tools the reply is constrained to
 /// `schema` through `output_config.format`; with tools there is no format (the answer is the last text block).
-/// Sonnet always carries `output_config.effort`; Haiku never does. `tool_choice` is never sent (Sonnet 5.5
-/// rejects forced tool use).
+/// Sonnet runs adaptive thinking and always carries `output_config.effort` (plus the server-side fallback);
+/// Haiku keeps thinking disabled and never sends an effort key (run 2's proven shape). The system prompt is
+/// one text block with a `cache_control` breakpoint for both models (callers keep it fixed, so it caches).
+/// `tool_choice` is never sent (Sonnet rejects forced tool use).
 fn build_body(
     model: Model,
     system: &str,
@@ -311,7 +315,7 @@ fn build_body(
     let mut body = json!({
         "model": model.id(),
         "max_tokens": max_tokens,
-        "system": system,
+        "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": user}],
     });
     let mut output_config = json!({});
@@ -709,7 +713,7 @@ impl<'a> Llm<'a> {
             .post(format!("{}/v1/messages", self.base_url))
             .header("x-api-key", key_header)
             .header("anthropic-version", ANTHROPIC_VERSION)
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(opts.timeout.unwrap_or(REQUEST_TIMEOUT))
             .json(body);
         if model == Model::Sonnet {
             req = req.header("anthropic-beta", SONNET_FALLBACK_BETA);
@@ -1085,8 +1089,13 @@ mod tests {
     fn model_ids_map_to_price_lists() {
         assert_eq!(model_for_pricing("claude-haiku-5-5"), (Model::Haiku, true));
         assert_eq!(
-            model_for_pricing("claude-sonnet-5-5-20261101"),
+            model_for_pricing("claude-sonnet-5-6-20270101"),
             (Model::Sonnet, true)
+        );
+        // The run-2 Sonnet is no longer a known id: priced as Sonnet, but logged as unknown.
+        assert_eq!(
+            model_for_pricing("claude-sonnet-5-5"),
+            (Model::Sonnet, false)
         );
         assert_eq!(model_for_pricing("claude-opus-9"), (Model::Sonnet, false));
     }

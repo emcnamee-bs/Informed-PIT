@@ -11,6 +11,12 @@ pub struct Settings {
     pub daily_usd_cap: f64,
     pub run_usd_cap: f64,
     pub max_candidates_per_day: u32,
+    /// Series tickers (upper-cased) on which Kalshi charges a maker fee (`PIT_MAKER_FEE_SERIES`, comma-separated);
+    /// resting orders on every other series are free.
+    pub maker_fee_series: Vec<String>,
+    /// Share of candidates that fail R5 on which the dossier, both decisions and the label still run as shadows
+    /// (`PIT_SAMPLE_NON_R5`, 0..=1, default 0: off).
+    pub sample_non_r5: f64,
 }
 
 // Debug is manual so the API key can never end up in a log line.
@@ -26,6 +32,8 @@ impl fmt::Debug for Settings {
             .field("daily_usd_cap", &self.daily_usd_cap)
             .field("run_usd_cap", &self.run_usd_cap)
             .field("max_candidates_per_day", &self.max_candidates_per_day)
+            .field("maker_fee_series", &self.maker_fee_series)
+            .field("sample_non_r5", &self.sample_non_r5)
             .finish()
     }
 }
@@ -53,17 +61,27 @@ impl Settings {
                 .or_else(|| non_empty("USERPROFILE"))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            home.join("informed-pit2-data")
+            home.join("informed-pit3-data")
         });
+        let maker_fee_series = non_empty("PIT_MAKER_FEE_SERIES")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_uppercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         Settings {
             data_dir,
             anthropic_key: non_empty("ANTHROPIC_API_KEY"),
             score_threshold: num("PIT_SCORE_THRESHOLD", 80.0),
-            daily_usd_cap: num("PIT_DAILY_USD_CAP", 5.0),
-            run_usd_cap: num("PIT_RUN_USD_CAP", 100.0),
+            daily_usd_cap: num("PIT_DAILY_USD_CAP", 1.50),
+            run_usd_cap: num("PIT_RUN_USD_CAP", 48.0),
             max_candidates_per_day: non_empty("PIT_MAX_CANDIDATES_PER_DAY")
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(30),
+            maker_fee_series,
+            sample_non_r5: num("PIT_SAMPLE_NON_R5", 0.0).clamp(0.0, 1.0),
         }
     }
 }
@@ -84,12 +102,33 @@ mod tests {
     #[test]
     fn defaults() {
         let s = Settings::from_lookup(lookup(&[("HOME", "/home/x")]));
-        assert_eq!(s.data_dir, PathBuf::from("/home/x/informed-pit2-data"));
+        assert_eq!(s.data_dir, PathBuf::from("/home/x/informed-pit3-data"));
         assert!(s.anthropic_key.is_none());
         assert_eq!(s.score_threshold, 80.0);
-        assert_eq!(s.daily_usd_cap, 5.0);
-        assert_eq!(s.run_usd_cap, 100.0);
+        assert_eq!(s.daily_usd_cap, 1.5);
+        assert_eq!(s.run_usd_cap, 48.0);
         assert_eq!(s.max_candidates_per_day, 30);
+        assert!(s.maker_fee_series.is_empty());
+        assert_eq!(s.sample_non_r5, 0.0);
+    }
+
+    #[test]
+    fn maker_fee_series_and_sample_parse() {
+        let s = Settings::from_lookup(lookup(&[
+            ("PIT_MAKER_FEE_SERIES", "kxfoo, KXBAR,, "),
+            ("PIT_SAMPLE_NON_R5", "0.25"),
+        ]));
+        assert_eq!(s.maker_fee_series, vec!["KXFOO", "KXBAR"]);
+        assert_eq!(s.sample_non_r5, 0.25);
+        let d = format!("{s:?}");
+        assert!(d.contains("maker_fee_series") && d.contains("sample_non_r5"));
+        // Clamped to 0..=1; junk falls back to 0.
+        let s = Settings::from_lookup(lookup(&[("PIT_SAMPLE_NON_R5", "2")]));
+        assert_eq!(s.sample_non_r5, 1.0);
+        let s = Settings::from_lookup(lookup(&[("PIT_SAMPLE_NON_R5", "x")]));
+        assert_eq!(s.sample_non_r5, 0.0);
+        let s = Settings::from_lookup(lookup(&[("PIT_SAMPLE_NON_R5", "-1")]));
+        assert_eq!(s.sample_non_r5, 0.0);
     }
 
     #[test]
@@ -105,8 +144,8 @@ mod tests {
         assert_eq!(s.data_dir, PathBuf::from("/d"));
         assert_eq!(s.anthropic_key.as_deref(), Some("sk-secret"));
         assert_eq!(s.score_threshold, 70.5);
-        assert_eq!(s.daily_usd_cap, 5.0);
-        assert_eq!(s.run_usd_cap, 100.0);
+        assert_eq!(s.daily_usd_cap, 1.5);
+        assert_eq!(s.run_usd_cap, 48.0);
         assert_eq!(s.max_candidates_per_day, 12);
     }
 

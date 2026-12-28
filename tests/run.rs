@@ -858,22 +858,27 @@ fn search_allowed_false_at_80_percent() {
     let f = started();
     let c = &f.conn;
     let now = START + 3600;
-    assert_eq!(f.settings.daily_usd_cap, 5.0);
-    assert_eq!(f.settings.run_usd_cap, 100.0);
-    llm_spend(c, 3.99, now - 100);
+    assert_eq!(f.settings.daily_usd_cap, 1.5);
+    assert_eq!(f.settings.run_usd_cap, 48.0);
+    llm_spend(c, 1.19, now - 100);
     assert!(run::search_allowed(c, &f.settings, now).unwrap());
     llm_spend(c, 0.02, now - 50);
     assert!(
         !run::search_allowed(c, &f.settings, now).unwrap(),
-        "day spend over 4.00 of 5.00"
+        "day spend over 1.20 of 1.50 (80 %)"
     );
     // The next UTC day the daily figure starts again.
     assert!(run::search_allowed(c, &f.settings, now + DAY).unwrap());
-    // The run cap binds at 80 % as well (spend so far: 4.01 + 76.50).
-    llm_spend(c, 76.5, START + 60);
-    assert!(!run::search_allowed(c, &f.settings, now + 2 * DAY).unwrap());
+    // The run cap binds at 80 % as well (spend so far: 1.21 + 37.18 = 38.39 of 48).
+    llm_spend(c, 37.18, START + 60);
+    assert!(run::search_allowed(c, &f.settings, now + 2 * DAY).unwrap());
+    llm_spend(c, 0.02, START + 61);
+    assert!(
+        !run::search_allowed(c, &f.settings, now + 2 * DAY).unwrap(),
+        "run spend over 38.40 of 48 (80 %)"
+    );
     assert!(!run::run_cap_hit(c, &f.settings, now + 2 * DAY).unwrap());
-    llm_spend(c, 20.0, START + 120);
+    llm_spend(c, 10.0, START + 120);
     assert!(run::run_cap_hit(c, &f.settings, now + 2 * DAY).unwrap());
 }
 
@@ -882,17 +887,17 @@ fn run_cap_hit_counts_the_smallest_label_estimate() {
     let f = started();
     let c = &f.conn;
     let now = START + 3600;
-    assert_eq!(f.settings.run_usd_cap, 100.0);
+    assert_eq!(f.settings.run_usd_cap, 48.0);
     assert_eq!(run::MIN_LABEL_ESTIMATE_USD, 0.05);
-    llm_spend(c, 99.94, START + 60);
+    llm_spend(c, 47.94, START + 60);
     assert!(
         !run::run_cap_hit(c, &f.settings, now).unwrap(),
-        "99.94 + 0.05 is under the cap"
+        "47.94 + 0.05 is under the cap"
     );
     llm_spend(c, 0.02, START + 120);
     assert!(
         run::run_cap_hit(c, &f.settings, now).unwrap(),
-        "99.96 + 0.05 passes the cap although spend is under it"
+        "47.96 + 0.05 passes the cap although spend is under it"
     );
 }
 
