@@ -4,6 +4,7 @@ pub mod analysis;
 pub mod candidates;
 pub mod config;
 pub mod db;
+pub mod decide;
 mod decisions;
 pub mod dossier;
 pub mod eventlog;
