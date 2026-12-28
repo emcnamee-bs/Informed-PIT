@@ -5,6 +5,7 @@ pub mod candidates;
 pub mod config;
 pub mod db;
 mod decisions;
+pub mod dossier;
 pub mod eventlog;
 pub mod features;
 pub mod http;
