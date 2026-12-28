@@ -57,8 +57,8 @@ the CLI shape, the systemd unit, `scripts/remote-cargo.sh`.
 - Models: dossier and labels `claude-haiku-5-5`; Q1 decision `claude-sonnet-5-6` (`Model::Sonnet.id()` changes;
   prices unchanged at $2/$10, cache read $0.10); Q2 decision `claude-haiku-5-5`. Sonnet 5.6: adaptive thinking
   (never `disabled`, never `budget_tokens`), effort set explicitly, never forced `tool_choice`,
-  `fallbacks: "default"` with beta `server-side-fallback-2026-07-01` as now. Haiku 5.5: adaptive thinking, effort
-  explicit; it has no server-side fallback. Web tools stay `web_search_20260209` / `web_fetch_20260209` (proved
+  `fallbacks: "default"` with beta `server-side-fallback-2026-07-01` as now. Haiku 5.5: **thinking disabled and no effort key, as in v2** (proved in 1,067 run-2 label calls; allowed on
+  Haiku 5.5; cheapest); it has no server-side fallback. Web tools stay `web_search_20260209` / `web_fetch_20260209` (proved
   on Haiku 5.5 in run 2: 1,067 label calls); the builder may try `_20260318` in the smoke and keep it only if it
   works. Haiku's occasional malformed first `web_search` input still counts against `max_uses`, so allowances
   stay one above what a call needs.
@@ -114,7 +114,7 @@ print **< 1,000** (`big_print`). Constants `R5_MIN_SIDE_C 25.0`, `R5_MAX_SIDE_C 
 ### 6.1 The Haiku dossier (`dossier::build`), one per R5 candidate
 
 `claude-haiku-5-5`, tools `web_search` (`max_uses` **5**: 4 wanted plus one for a malformed first call) and
-`web_fetch` (`max_uses` **3**, `max_content_tokens` **8,000**), effort **`low`**, `max_tokens` 1,500, timeout
+`web_fetch` (`max_uses` **3**, `max_content_tokens` **8,000**), thinking disabled (no effort), `max_tokens` 1,500, timeout
 300 s, `pause_turn` resumed up to 3 times, deadline = the candidate's `created_ts + MAX_ELAPSED_S`. Tools rule
 out `output_config.format`, so the prompt asks for one JSON object as the last text block and the client parses
 the last text block (one retry on bad JSON, as now).
@@ -161,8 +161,8 @@ band, series tag and time-to-close bucket, looked up from a small const table (`
 
 ### 6.3 The decision (`decide::call`), Q1 on Sonnet 5.6, Q2 on Haiku 5.5
 
-No tools, `output_config.format` with the schema below, effort **`medium`** on both (explicit), adaptive
-thinking, `max_tokens` 600, timeout 120 s, Sonnet with `fallbacks: "default"`. Input: the same `<investigation>`
+No tools, `output_config.format` with the schema below; Sonnet at effort **`medium`** (explicit) with adaptive
+thinking, Haiku with thinking disabled and no effort key; `max_tokens` 600, timeout 120 s, Sonnet with `fallbacks: "default"`. Input: the same `<investigation>`
 document as the dossier minus the bars (markets, move, order flow, tag, the candidate's card) plus the dossier
 JSON, plus the buy threshold line (limit price and the probability that clears it, margin 0.03). The system
 prompt (fixed, cached) says: you decide whether to paper-buy the move's side at the limit price; estimate the
