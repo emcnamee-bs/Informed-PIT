@@ -2,13 +2,14 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use informed_pit::decide::{self, DecisionInput};
 use informed_pit::eventlog::EventLog;
+use informed_pit::features::OrderFlow;
 use informed_pit::http::Http;
-use informed_pit::kalshi::Client;
-use informed_pit::llm::{
-    web_fetch_tool, web_search_tool, CallMeta, CallOpts, Llm, Model, ANTHROPIC_BASE,
-};
-use informed_pit::{analysis, config, db, report, review, run, status, universe};
+use informed_pit::kalshi::{Client, Side};
+use informed_pit::llm::{web_search_tool, CallMeta, CallOpts, Llm, Model, ANTHROPIC_BASE};
+use informed_pit::review::{self, Investigation, ReviewMarket};
+use informed_pit::{analysis, config, db, dossier, policy, report, run, status, universe};
 
 #[derive(Parser)]
 #[command(
@@ -63,7 +64,9 @@ enum Command {
         #[arg(long)]
         no_fetch: bool,
     },
-    /// Print the verdict on the settled paper trades (provisional until the last trade settles).
+    /// Print the verdict on the settled paper trades per policy and fill kind, as
+    /// `{"Q0": {"maker": {...}, "taker": {...}}, "Q1": ..., "Q2": ...}` (maker is the run's verdict, taker the
+    /// shadow beside it; provisional until the last trade settles).
     Verdict,
     /// Build the market universe (the markets the watcher polls).
     Universe {
@@ -74,21 +77,27 @@ enum Command {
         #[arg(long, default_value = "config/universe.toml")]
         rules: PathBuf,
     },
-    /// Four live calls (needs ANTHROPIC_API_KEY): a tiny Haiku and a tiny Sonnet JSON call, then one Sonnet
-    /// and one Haiku call that each use the web search tool once (Sonnet also has web fetch). Prints per call
-    /// the model served, tokens, searches billed, cost and latency, and ends with the total searches billed
-    /// (expected 2) and the spend. Costs about 3 cents and counts against today's and the run's caps.
+    /// Three live calls (needs ANTHROPIC_API_KEY): a tiny Haiku JSON call, a tiny Sonnet 5.6 JSON call, then
+    /// one Haiku call that uses the web search tool once. Prints per call the model served, tokens, searches
+    /// billed, cost and latency, and ends with the total searches billed (expected 1) and the spend. Costs
+    /// about 1 cent and counts against today's and the run's caps; writes only `llm_calls` rows.
     LlmSmoke,
-    /// One live P3 search review (needs ANTHROPIC_API_KEY) of TICKER with a synthetic move: the real
-    /// SYSTEM_PROMPT_V2_SEARCH and user prompt, the same tools and limits as the service, on a 10 c rise to the
-    /// current mid over 5 minutes that started 5 minutes ago. Writes only its `llm_calls` row(s), no review row.
-    /// Prints the model served, tokens, searches billed, cost, latency, the number of text blocks in the final
-    /// reply, whether the JSON parsed, and the decision, probability and explaining-source count. Costs roughly
-    /// 10-50 cents and counts against the caps: run it before `start --confirm` to size the search limits.
-    ReviewSmoke {
-        /// Kalshi market ticker (an open market with a quote).
+    /// One real Haiku dossier (about 5 cents) on a synthetic move in a live market: a 10 c rise over 5 minutes
+    /// with a 300-contract print, as the investigator would show it. Prints the dossier JSON, searches billed,
+    /// tokens, cost and the request count. No candidate row is written (only `llm_calls`).
+    DossierSmoke {
+        /// Kalshi market ticker.
         ticker: String,
-        /// Universe rules file (for the series tag).
+        /// Universe rules file (for the series tag the base-rate card uses).
+        #[arg(long, default_value = "config/universe.toml")]
+        rules: PathBuf,
+    },
+    /// The dossier of `dossier-smoke`, then the Q1 (Sonnet 5.6) and Q2 (Haiku) decision calls on it (about 7
+    /// cents in all). Prints both replies and the total cost. Writes only `llm_calls` rows.
+    DecideSmoke {
+        /// Kalshi market ticker.
+        ticker: String,
+        /// Universe rules file (for the series tag the base-rate card uses).
         #[arg(long, default_value = "config/universe.toml")]
         rules: PathBuf,
     },
@@ -115,7 +124,8 @@ async fn main() -> Result<()> {
         Command::Backup => backup_cmd(),
         Command::Universe { dry_run, rules } => universe_cmd(dry_run, &rules).await,
         Command::LlmSmoke => llm_smoke_cmd().await,
-        Command::ReviewSmoke { ticker, rules } => review_smoke_cmd(&ticker, &rules).await,
+        Command::DossierSmoke { ticker, rules } => dossier_smoke_cmd(&ticker, &rules).await,
+        Command::DecideSmoke { ticker, rules } => decide_smoke_cmd(&ticker, &rules).await,
         Command::NewsSmoke { query } => news_smoke_cmd(&query).await,
     }
 }
@@ -228,11 +238,7 @@ async fn analysis_cmd(json: bool, fetch: bool) -> Result<()> {
 fn verdict_cmd() -> Result<()> {
     let settings = config::Settings::from_env();
     let conn = open_db(&settings)?;
-    // JSON object keyed "P0".."P3".
-    let v: std::collections::BTreeMap<&str, _> = run::load_verdicts(&conn, now())?
-        .into_iter()
-        .map(|(p, v)| (p.as_str(), v))
-        .collect();
+    let v = status::verdict_json(&conn, now())?;
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
 }
@@ -277,9 +283,17 @@ async fn llm_smoke_cmd() -> Result<()> {
         "additionalProperties": false
     });
     let mut searches = 0;
+    // Effort low keeps the Sonnet call tiny; Haiku never sends an effort key (thinking disabled).
+    let json_opts = CallOpts {
+        tools: Vec::new(),
+        effort: Some("low"),
+        search_max_uses: 0,
+        deadline_ts: None,
+        timeout: None,
+    };
     for model in [Model::Haiku, Model::Sonnet] {
         let (value, meta) = llm
-            .json_call(
+            .json_call_with_opts(
                 model,
                 "smoke",
                 None,
@@ -287,41 +301,32 @@ async fn llm_smoke_cmd() -> Result<()> {
                 "Put the word pong in the answer field.",
                 schema.clone(),
                 300,
+                &json_opts,
             )
             .await
             .with_context(|| format!("{} call", model.id()))?;
         searches += meta.search_count;
         print_smoke_call("json", model, &meta, &value);
     }
-    // The two kinds of tool call the service makes, each shrunk to one search: a search review (Sonnet, search
-    // and fetch) and a label pass (Haiku, search only).
+    // The kind of tool call the service makes (the dossier and the label pass, both Haiku with web search),
+    // shrunk to one search.
     let system = "Reply with a JSON object only";
     let user = "Search the web once for the current UTC date on a news site, then reply with \
                 {\"date\": \"<YYYY-MM-DD>\", \"source\": \"<url>\"} as the last text.";
-    let sonnet_opts = CallOpts {
-        tools: vec![web_search_tool(1), web_fetch_tool(1, 4_000)],
-        effort: Some("low"),
-        search_max_uses: 1,
-        deadline_ts: None,
-    };
     let haiku_opts = CallOpts {
         tools: vec![web_search_tool(1)],
         effort: None,
         search_max_uses: 1,
         deadline_ts: None,
+        timeout: None,
     };
-    for (label, model, max_tokens, opts) in [
-        ("search+fetch", Model::Sonnet, 2_000, &sonnet_opts),
-        ("search", Model::Haiku, 800, &haiku_opts),
-    ] {
-        let (value, meta) = llm
-            .tool_json_call(model, "smoke", None, system, user, max_tokens, opts)
-            .await
-            .with_context(|| format!("{} {label} call", model.id()))?;
-        searches += meta.search_count;
-        print_smoke_call(label, model, &meta, &value);
-    }
-    println!("searches billed in total: {searches} (expected 2)");
+    let (value, meta) = llm
+        .tool_json_call(Model::Haiku, "smoke", None, system, user, 800, &haiku_opts)
+        .await
+        .with_context(|| format!("{} search call", Model::Haiku.id()))?;
+    searches += meta.search_count;
+    print_smoke_call("search", Model::Haiku, &meta, &value);
+    println!("searches billed in total: {searches} (expected 1)");
     println!(
         "spend today ${:.6}, this run ${:.6}",
         informed_pit::llm::spend_today(&conn),
@@ -330,120 +335,203 @@ async fn llm_smoke_cmd() -> Result<()> {
     Ok(())
 }
 
-/// `review-smoke`: see the command's doc. Costs roughly 10-50 cents; run it before `start --confirm` to size
-/// the search limits (`max_uses`, `max_content_tokens`).
-async fn review_smoke_cmd(ticker: &str, rules_path: &std::path::Path) -> Result<()> {
-    let settings = config::Settings::from_env();
-    anyhow::ensure!(
-        settings.anthropic_key.is_some(),
-        "ANTHROPIC_API_KEY is not set (put it in ~/.config/informed-pit/env)"
-    );
-    let rules_path = resolve_rules(rules_path);
-    let rules = universe::UniverseRules::load(&rules_path)
-        .with_context(|| format!("load {}", rules_path.display()))?;
-    let conn = open_db(&settings)?;
-    let log = EventLog::new(&settings.data_dir);
-    let http = Http::new(EventLog::new(&settings.data_dir));
-    let client = Client::new(&http);
-    let market = client
-        .get_market(ticker)
-        .await
-        .with_context(|| format!("market {ticker}"))?;
-    let mid = informed_pit::watcher::mid_c(market.yes_bid_c, market.yes_ask_c, market.last_c)
-        .with_context(|| format!("{ticker} has no quote"))?;
-    let mid_c = (mid.round() as i64).clamp(1, 99) as u32;
-    let from_c = (mid_c as i64 - 10).clamp(1, 99) as u32;
-    let category = client
-        .get_event_category(&conn, &market.event_ticker)
-        .await
-        .unwrap_or(None);
-    let series_tag = universe::tag_for(&rules, &market.series_ticker, category.as_deref());
-    let now = now();
-    let input = review::ReviewInputV2 {
-        direction: informed_pit::kalshi::Side::Yes,
-        move_start_ts: now - 300,
-        now,
-        markets: vec![review::ReviewMarket {
-            ticker: market.ticker.clone(),
-            title: market.title.clone(),
-            subtitle: market.subtitle.clone(),
-            rules: market.rules_primary.clone(),
-            from_c,
-            to_c: mid_c,
-            window_min: 5,
-            current_mid_c: Some(mid),
-        }],
-        bars_ticker: market.ticker.clone(),
-        bars: Vec::new(),
-        flow: informed_pit::features::OrderFlow {
-            max_print: 300,
-            n_prints: 5,
-            top_share: 0.5,
-        },
-        series_tag: series_tag.to_string(),
-    };
-    println!(
-        "{ticker}: {} (series tag {series_tag}), synthetic move {from_c} -> {mid_c} c over 5 min",
-        market.title
-    );
-    let llm = Llm::new(&http, &conn, &log, &settings, ANTHROPIC_BASE);
-    let result = llm
-        .tool_json_call(
-            Model::Sonnet,
-            "review_smoke",
-            None,
-            review::SYSTEM_PROMPT_V2_SEARCH,
-            &review::user_prompt_v2(&input),
-            review::SEARCH_MAX_TOKENS,
-            &review::search_call_opts(),
+/// What the dossier and decision smokes share: the open database, logs, HTTP and a synthetic
+/// [`Investigation`] on a live market.
+struct Smoke {
+    settings: config::Settings,
+    conn: rusqlite::Connection,
+    log: EventLog,
+    http: Http,
+}
+
+impl Smoke {
+    fn open() -> Result<Smoke> {
+        let settings = config::Settings::from_env();
+        anyhow::ensure!(
+            settings.anthropic_key.is_some(),
+            "ANTHROPIC_API_KEY is not set (put it in ~/.config/informed-pit/env)"
+        );
+        let conn = open_db(&settings)?;
+        let log = EventLog::new(&settings.data_dir);
+        let http = Http::new(EventLog::new(&settings.data_dir));
+        Ok(Smoke {
+            settings,
+            conn,
+            log,
+            http,
+        })
+    }
+
+    fn llm(&self) -> Llm<'_> {
+        Llm::new(
+            &self.http,
+            &self.conn,
+            &self.log,
+            &self.settings,
+            ANTHROPIC_BASE,
         )
-        .await;
-    // The final reply is the newest review_smoke row; count its text blocks (citations split the answer).
-    let (calls, last_response): (i64, Option<String>) = conn.query_row(
-        "SELECT (SELECT COUNT(*) FROM llm_calls WHERE role = 'review_smoke' AND ts >= ?1),
-                (SELECT response_json FROM llm_calls WHERE role = 'review_smoke' ORDER BY id DESC LIMIT 1)",
-        [now],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let text_blocks = last_response
-        .as_deref()
-        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
-        .and_then(|v| v["content"].as_array().cloned())
-        .map(|c| c.iter().filter(|b| b["type"] == "text").count())
-        .unwrap_or(0);
-    match result {
-        Ok((value, meta)) => {
-            println!(
-                "served by {}, {} in / {} out tokens, {} searches billed, ${:.4}, {} ms, {} request(s)",
-                meta.model_used,
-                meta.usage.input_tokens,
-                meta.usage.output_tokens,
-                meta.search_count,
-                meta.cost_usd,
-                meta.latency_ms,
-                meta.call_ids.len(),
-            );
-            println!("text blocks in the final reply: {text_blocks}");
-            println!("JSON parsed: yes");
-            let explaining = value["explaining_sources"].as_array().map_or(0, Vec::len);
-            println!(
-                "decision {}, probability {}, explaining_sources {explaining}",
-                value["decision"], value["probability"]
-            );
-            Ok(())
-        }
-        Err(e) => {
-            let spent: f64 = conn.query_row(
-                "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE role = 'review_smoke' AND ts >= ?1",
-                [now],
-                |r| r.get(0),
-            )?;
-            println!("{calls} request(s), ${spent:.4} spent");
-            println!("text blocks in the final reply: {text_blocks}");
-            println!("JSON parsed: no ({e})");
-            Err(anyhow::anyhow!("review smoke failed: {e}"))
+    }
+
+    /// A synthetic move on `ticker` as the investigator would present it: a 10 c rise over 5 minutes to the
+    /// live mid, flow 300 contracts in the biggest of 5 prints (top share 0.5), no bars, the series tag from
+    /// the rules. Prints one line describing it.
+    async fn synthetic_investigation(
+        &self,
+        ticker: &str,
+        rules_path: &std::path::Path,
+    ) -> Result<Investigation> {
+        let rules_path = resolve_rules(rules_path);
+        let rules = universe::UniverseRules::load(&rules_path)
+            .with_context(|| format!("load {}", rules_path.display()))?;
+        let client = Client::new(&self.http);
+        let market = client
+            .get_market(ticker)
+            .await
+            .with_context(|| format!("market {ticker}"))?;
+        let mid = informed_pit::watcher::mid_c(market.yes_bid_c, market.yes_ask_c, market.last_c)
+            .with_context(|| format!("{ticker} has no quote"))?;
+        let mid_c = (mid.round() as i64).clamp(1, 99) as u32;
+        let from_c = (mid_c as i64 - 10).clamp(1, 99) as u32;
+        let category = client
+            .get_event_category(&self.conn, &market.event_ticker)
+            .await
+            .unwrap_or(None);
+        let series_tag = universe::tag_for(&rules, &market.series_ticker, category.as_deref());
+        let now = now();
+        println!(
+            "{ticker}: {} (series tag {series_tag}, closes {} UTC), synthetic move {from_c} -> {mid_c} c over 5 min",
+            market.title,
+            chrono::DateTime::from_timestamp(market.close_ts, 0).unwrap_or_default()
+        );
+        Ok(Investigation {
+            direction: Side::Yes,
+            move_start_ts: now - 300,
+            now,
+            markets: vec![ReviewMarket {
+                ticker: market.ticker.clone(),
+                title: market.title.clone(),
+                subtitle: market.subtitle.clone(),
+                rules: market.rules_primary.clone(),
+                from_c,
+                to_c: mid_c,
+                window_min: 5,
+                current_mid_c: Some(mid),
+            }],
+            bars_ticker: market.ticker.clone(),
+            bars: Vec::new(),
+            flow: OrderFlow {
+                max_print: 300,
+                n_prints: 5,
+                top_share: 0.5,
+            },
+            series_tag: series_tag.to_string(),
+            close_ts: Some(market.close_ts),
+        })
+    }
+
+    /// Requests made and dollars spent by `role` since `since` (what a failed call still cost).
+    fn spent(&self, role: &str, since: i64) -> Result<(i64, f64)> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(cost_usd), 0) FROM llm_calls WHERE role = ?1 AND ts >= ?2",
+            rusqlite::params![role, since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// One dossier call on `input` (no candidate row), printed; the dossier, the raw reply and the meta.
+    async fn dossier(
+        &self,
+        llm: &Llm<'_>,
+        input: &Investigation,
+    ) -> Result<(dossier::Dossier, serde_json::Value, CallMeta)> {
+        let since = now();
+        match dossier::call(llm, None, input, None).await {
+            Ok((d, raw, meta)) => {
+                println!("{}", serde_json::to_string_pretty(&raw)?);
+                println!(
+                    "dossier: served by {}, {} in / {} out tokens, {} searches billed, ${:.4}, {} ms, {} request(s)",
+                    meta.model_used,
+                    meta.usage.input_tokens,
+                    meta.usage.output_tokens,
+                    meta.search_count,
+                    meta.cost_usd,
+                    meta.latency_ms,
+                    meta.call_ids.len(),
+                );
+                println!(
+                    "parsed: already_explained {}, catalyst_before_close {}, public_expectation {}, market_type {}, {} explaining source(s)",
+                    d.already_explained,
+                    d.catalyst_before_close,
+                    d.public_expectation,
+                    d.market_type,
+                    d.explaining_sources.len()
+                );
+                Ok((d, raw, meta))
+            }
+            Err(e) => {
+                let (calls, spent) = self.spent(dossier::ROLE, since)?;
+                println!("{calls} request(s), ${spent:.4} spent");
+                Err(anyhow::anyhow!("dossier smoke failed: {e}"))
+            }
         }
     }
+}
+
+async fn dossier_smoke_cmd(ticker: &str, rules_path: &std::path::Path) -> Result<()> {
+    let smoke = Smoke::open()?;
+    let input = smoke.synthetic_investigation(ticker, rules_path).await?;
+    let llm = smoke.llm();
+    smoke.dossier(&llm, &input).await?;
+    Ok(())
+}
+
+async fn decide_smoke_cmd(ticker: &str, rules_path: &std::path::Path) -> Result<()> {
+    let smoke = Smoke::open()?;
+    let input = smoke.synthetic_investigation(ticker, rules_path).await?;
+    let llm = smoke.llm();
+    let (built, _raw, meta) = smoke.dossier(&llm, &input).await?;
+    let mut total = meta.cost_usd;
+    // The threshold and card as the investigator computes them (decision on the maker limit at the live mid).
+    let best = review::best_market(&input).context("no market")?;
+    let (limit_c, min_probability) = review::buy_threshold(input.direction, best.current_mid_c)
+        .context("no quote to decide at")?;
+    let mid = best.current_mid_c.unwrap_or(f64::NAN);
+    let side_mid = policy::side_price(input.direction, mid);
+    let hours = input.close_ts.map(|c| (c - input.now).div_euclid(3600));
+    let card = dossier::card_for(side_mid, &input.series_tag, hours);
+    let din = DecisionInput {
+        investigation: &input,
+        dossier: &built,
+        limit_c,
+        min_probability,
+        card,
+    };
+    println!("decision threshold: limit {limit_c} c, probability at least {min_probability}");
+    for (label, model) in [("Q1", Model::Sonnet), ("Q2", Model::Haiku)] {
+        let since = now();
+        let (value, meta) = match decide::call(&llm, model, "smoke", None, &din, None).await {
+            Ok(x) => x,
+            Err(e) => {
+                let (calls, spent) = smoke.spent("smoke", since)?;
+                println!("{label}: {calls} request(s), ${spent:.4} spent");
+                return Err(anyhow::anyhow!("{label} decision smoke failed: {e}"));
+            }
+        };
+        total += meta.cost_usd;
+        print_smoke_call(label, model, &meta, &value);
+        match decide::validate(&value) {
+            Ok(r) => println!(
+                "  valid: {} at probability {:.2} (clears {}), catalyst_used {}",
+                r.decision,
+                r.probability,
+                policy::probability_clears(r.probability, limit_c),
+                r.catalyst_used
+            ),
+            Err(why) => println!("  INVALID reply: {why}"),
+        }
+    }
+    println!("total cost ${total:.4} (dossier plus two decisions)");
+    Ok(())
 }
 
 fn print_smoke_call(label: &str, model: Model, meta: &CallMeta, value: &serde_json::Value) {

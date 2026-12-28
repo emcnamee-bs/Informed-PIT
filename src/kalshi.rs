@@ -93,6 +93,30 @@ pub fn taker_fee_cents(count: i64, price_c: u32) -> i64 {
     (numerator + 9_999) / 10_000
 }
 
+/// Kalshi maker fee in cents for a resting order filled at `price_c`: 0 unless `series_ticker` is listed in
+/// `fee_series` (case-insensitive; the `PIT_MAKER_FEE_SERIES` setting), else `ceil(1.75 * C * p * (100 - p) /
+/// 10000)` cents, i.e. `ceil(0.0175 * C * P * (1 - P))` dollars. Same zero cases as [`taker_fee_cents`]; an
+/// unfilled resting order costs nothing.
+pub fn maker_fee_cents(
+    count: i64,
+    price_c: u32,
+    series_ticker: &str,
+    fee_series: &[String],
+) -> i64 {
+    if count <= 0 || price_c == 0 || price_c >= 100 {
+        return 0;
+    }
+    if !fee_series
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(series_ticker))
+    {
+        return 0;
+    }
+    let p = price_c as i64;
+    let numerator = 175 * count * p * (100 - p);
+    (numerator + 999_999) / 1_000_000
+}
+
 // ---------------------------------------------------------------------------------------------
 // Parsing
 // ---------------------------------------------------------------------------------------------

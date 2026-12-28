@@ -298,7 +298,8 @@ pub fn on_score(
             "INSERT INTO candidate_markets (candidate_id, ticker, score_json) VALUES (?1, ?2, ?3)",
             params![id, ticker, score_json(ticker, s, flow).to_string()],
         )?;
-        crate::labels::schedule(tx, id, move_start_min)?;
+        // The label pass is not scheduled here: the investigator schedules it once R5 passes (or the
+        // candidate is sampled), so failed-R5 candidates get no label (v3 spec section 9).
         Ok((Outcome::NewCandidate(id), "new_candidate"))
     })?;
 

@@ -1,9 +1,10 @@
 //! `informed-pit report <candidate_id>`: the whole trail of one candidate, as JSON or readable text.
 //!
-//! Sections in pipeline order: `candidate`, `members` (its markets), the RSS `searches`, the Sonnet `reviews`
-//! (kind, decision, probability, `sources` parsed from `sources_json`, reasoning), the four `policy_decisions`
-//! (P0 to P3, every column), the `labels` (the stored passes and the `derived_label`), `llm_calls` (metering
-//! only, not the prompt bodies, which stay in the table), `paper_trades`, `settlements`, `events` and `errors`.
+//! Sections in pipeline order: `candidate`, `members` (its markets), the RSS `searches`, the Haiku `dossier`
+//! (one row at most; `sources_json` and `catalyst_json` come parsed as `sources` and `catalyst`), the model
+//! `decisions_llm` (Q1 then Q2), the three `policy_decisions` (Q0 to Q2, every column), the `maker_orders`
+//! (Q0 to Q2), the `labels` (the stored passes and the `derived_label`), `llm_calls` (metering only, not the
+//! prompt bodies, which stay in the table), `paper_trades`, `settlements`, `events` and `errors`.
 
 use anyhow::{bail, Result};
 use rusqlite::types::ValueRef;
@@ -25,14 +26,18 @@ const SECTIONS: &[(&str, &str)] = &[
         "searches",
         "SELECT * FROM searches WHERE candidate_id = ?1 ORDER BY id",
     ),
+    ("dossier", "SELECT * FROM dossiers WHERE candidate_id = ?1"),
     (
-        "reviews",
-        "SELECT id, ts, kind, decision, side, ticker, probability, explained_by_public_info, searches_used,
-                sources_json, reasoning FROM sonnet_reviews WHERE candidate_id = ?1 ORDER BY id",
+        "decisions_llm",
+        "SELECT * FROM decisions_llm WHERE candidate_id = ?1 ORDER BY policy, id",
     ),
     (
         "policy_decisions",
         "SELECT * FROM policy_decisions WHERE candidate_id = ?1 ORDER BY policy, id",
+    ),
+    (
+        "maker_orders",
+        "SELECT * FROM maker_orders WHERE candidate_id = ?1 ORDER BY policy, id",
     ),
     (
         "labels",
@@ -85,16 +90,24 @@ fn rows(conn: &Connection, sql: &str, id: i64) -> rusqlite::Result<Vec<Value>> {
     Ok(out)
 }
 
-/// `sources_json` (text) becomes `sources`, the parsed list (the text itself when it is not JSON).
-fn parse_sources(review: &mut Value) {
-    let Some(obj) = review.as_object_mut() else {
+/// The text column `from` becomes `to`, parsed as JSON (the text itself when it is not JSON, null when
+/// absent).
+fn parse_json_column(row: &mut Value, from: &str, to: &str) {
+    let Some(obj) = row.as_object_mut() else {
         return;
     };
-    let sources = match obj.remove("sources_json") {
+    let parsed = match obj.remove(from) {
         Some(Value::String(t)) => serde_json::from_str(&t).unwrap_or(Value::String(t)),
         _ => Value::Null,
     };
-    obj.insert("sources".to_string(), sources);
+    obj.insert(to.to_string(), parsed);
+}
+
+/// A dossier row's `sources_json` becomes `sources` (`{"explaining": [...], "expectation": [...]}`) and its
+/// `catalyst_json` becomes `catalyst`.
+fn parse_dossier(row: &mut Value) {
+    parse_json_column(row, "sources_json", "sources");
+    parse_json_column(row, "catalyst_json", "catalyst");
 }
 
 /// The trail as one JSON object (one key per section; `candidate` is an object, `labels` is
@@ -110,8 +123,8 @@ pub fn build(conn: &Connection, candidate_id: i64) -> Result<Value> {
                 }
                 r.remove(0)
             }
-            "reviews" => {
-                r.iter_mut().for_each(parse_sources);
+            "dossier" => {
+                r.iter_mut().for_each(parse_dossier);
                 Value::Array(r)
             }
             "labels" => json!({

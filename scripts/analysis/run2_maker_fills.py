@@ -1,7 +1,7 @@
 # Run-2 resting-order (maker) fill replay from the trade tape. Run on mini-mac after run2_features.py: python3 -I scripts/analysis/run2_maker_fills.py
-# Written 2026-12-28 for the run-3 brainstorm.
+# Reads the run-2 archive ~/archive/informed-pit-run2-RETIRED-2026-12-28/data/pit.db read-only. Written 2026-12-28 for the run-3 brainstorm.
 import sqlite3, json, math, os
-c = sqlite3.connect("file:/home/emac/informed-pit2-data/pit.db?mode=ro", uri=True)
+c = sqlite3.connect("file:/home/emac/archive/informed-pit-run2-RETIRED-2026-12-28/data/pit.db?mode=ro", uri=True)
 res = json.load(open("/tmp/pit3_results.json"))
 for tk, r in c.execute("select p.ticker, s.result from settlements s join paper_trades p on p.id=s.trade_id"):
     if r in ("yes","no"): res.setdefault(tk, r)

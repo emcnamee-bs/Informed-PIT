@@ -51,6 +51,8 @@ pub struct CallOpts {
     /// Unix seconds after which no resume (`pause_turn`) and no bad-JSON retry is started: the call ends with
     /// [`LlmError::Deadline`] instead. The first request is always sent. `None` = no deadline.
     pub deadline_ts: Option<i64>,
+    /// Per-request HTTP timeout; `None` = [`REQUEST_TIMEOUT`]. A timed-out request is not retried.
+    pub timeout: Option<Duration>,
 }
 
 /// Input tokens one web search's results are assumed to add to the request (reservation estimate only).
@@ -94,7 +96,7 @@ impl Model {
     pub fn id(self) -> &'static str {
         match self {
             Model::Haiku => "claude-haiku-5-5",
-            Model::Sonnet => "claude-sonnet-5-5",
+            Model::Sonnet => "claude-sonnet-5-6",
         }
     }
 
@@ -298,8 +300,10 @@ pub fn spend_run(conn: &Connection) -> f64 {
 
 /// Request body for one call (no headers, so it is safe to store). Without tools the reply is constrained to
 /// `schema` through `output_config.format`; with tools there is no format (the answer is the last text block).
-/// Sonnet always carries `output_config.effort`; Haiku never does. `tool_choice` is never sent (Sonnet 5.5
-/// rejects forced tool use).
+/// Sonnet runs adaptive thinking and always carries `output_config.effort` (plus the server-side fallback);
+/// Haiku keeps thinking disabled and never sends an effort key (run 2's proven shape). The system prompt is
+/// one text block with a `cache_control` breakpoint for both models (callers keep it fixed, so it caches).
+/// `tool_choice` is never sent (Sonnet rejects forced tool use).
 fn build_body(
     model: Model,
     system: &str,
@@ -311,7 +315,7 @@ fn build_body(
     let mut body = json!({
         "model": model.id(),
         "max_tokens": max_tokens,
-        "system": system,
+        "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": user}],
     });
     let mut output_config = json!({});
@@ -386,6 +390,9 @@ enum Reply {
     Refusal(String),
     Truncated,
     BadJson(String),
+    /// `stop_reason: schema_enforcement_failed`: the server could not keep the reply inside the schema; its
+    /// content is discarded and the call is retried like a bad-JSON reply.
+    SchemaFailed,
     /// `pause_turn`: the server's tool loop hit its iteration limit; carries the assistant content to send back.
     Paused(Vec<Value>),
 }
@@ -430,8 +437,9 @@ impl<'a> Llm<'a> {
         self.clock.map_or_else(|| Utc::now().timestamp(), |c| c())
     }
 
-    /// One JSON-schema call. A reply that is not valid JSON is retried once (a fresh call, governed and
-    /// recorded like the first); refusals and truncation are not retried.
+    /// One JSON-schema call. A reply that is not valid JSON, or that stopped with `schema_enforcement_failed`,
+    /// is retried once (a fresh call, governed and recorded like the first); refusals and truncation are not
+    /// retried.
     #[allow(clippy::too_many_arguments)]
     pub async fn json_call(
         &self,
@@ -660,6 +668,11 @@ impl<'a> Llm<'a> {
                 Reply::Refusal(category) => return Err(LlmError::Refusal { category }),
                 Reply::Truncated => return Err(LlmError::Truncated),
                 Reply::BadJson(why) => return Err(LlmError::BadJson(why)),
+                Reply::SchemaFailed => {
+                    return Err(LlmError::BadJson(
+                        "stop_reason schema_enforcement_failed".into(),
+                    ))
+                }
                 Reply::Paused(content) => assistant.extend(content),
             }
         }
@@ -709,7 +722,7 @@ impl<'a> Llm<'a> {
             .post(format!("{}/v1/messages", self.base_url))
             .header("x-api-key", key_header)
             .header("anthropic-version", ANTHROPIC_VERSION)
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(opts.timeout.unwrap_or(REQUEST_TIMEOUT))
             .json(body);
         if model == Model::Sonnet {
             req = req.header("anthropic-beta", SONNET_FALLBACK_BETA);
@@ -812,6 +825,10 @@ impl<'a> Llm<'a> {
             Reply::Refusal(cat) => ("refusal", Some(cat.clone())),
             Reply::Truncated => ("truncated", Some("stop_reason max_tokens".into())),
             Reply::BadJson(why) => ("bad_json", Some(why.clone())),
+            Reply::SchemaFailed => (
+                "schema_failed",
+                Some("stop_reason schema_enforcement_failed".into()),
+            ),
             Reply::Paused(_) => ("pause_turn", None),
         };
         rec.status = status;
@@ -996,7 +1013,8 @@ pub fn parse_tool_answer(text: &str) -> Result<Value, String> {
 
 /// Turn a 200 response into the JSON asked for, or the reason it is not usable. `tools` = the call declared
 /// server tools: the answer is [`tool_answer_text`] parsed by [`parse_tool_answer`]; otherwise it is the last
-/// text block, parsed as is.
+/// text block, parsed as is. `schema_enforcement_failed` (a 200 whose content the server could not keep inside
+/// the schema) is [`Reply::SchemaFailed`] without looking at the content.
 fn interpret(r: &ApiResponse, tools: bool) -> Reply {
     match r.stop_reason.as_deref() {
         Some("refusal") => {
@@ -1010,6 +1028,7 @@ fn interpret(r: &ApiResponse, tools: bool) -> Reply {
         }
         Some("max_tokens") => return Reply::Truncated,
         Some("pause_turn") => return Reply::Paused(r.content.clone()),
+        Some("schema_enforcement_failed") => return Reply::SchemaFailed,
         _ => {}
     }
     if tools {
@@ -1085,8 +1104,13 @@ mod tests {
     fn model_ids_map_to_price_lists() {
         assert_eq!(model_for_pricing("claude-haiku-5-5"), (Model::Haiku, true));
         assert_eq!(
-            model_for_pricing("claude-sonnet-5-5-20261101"),
+            model_for_pricing("claude-sonnet-5-6-20270101"),
             (Model::Sonnet, true)
+        );
+        // The run-2 Sonnet is no longer a known id: priced as Sonnet, but logged as unknown.
+        assert_eq!(
+            model_for_pricing("claude-sonnet-5-5"),
+            (Model::Sonnet, false)
         );
         assert_eq!(model_for_pricing("claude-opus-9"), (Model::Sonnet, false));
     }

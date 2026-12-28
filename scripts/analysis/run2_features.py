@@ -1,7 +1,7 @@
 # Run-2 feature cross-tabs, rule sets and a CV logistic check. Run on mini-mac: python3 -I scripts/analysis/run2_features.py
-# Reads ~/informed-pit2-data/pit.db read-only; caches Kalshi results in /tmp/pit3_results.json. Written 2026-12-28 for the run-3 brainstorm.
+# Reads the run-2 archive ~/archive/informed-pit-run2-RETIRED-2026-12-28/data/pit.db read-only; caches Kalshi results in /tmp/pit3_results.json. Written 2026-12-28 for the run-3 brainstorm.
 import sqlite3, json, os, math, random, time, urllib.request, datetime
-c = sqlite3.connect("file:/home/emac/informed-pit2-data/pit.db?mode=ro", uri=True)
+c = sqlite3.connect("file:/home/emac/archive/informed-pit-run2-RETIRED-2026-12-28/data/pit.db?mode=ro", uri=True)
 CACHE = "/tmp/pit3_results.json"
 cache = json.load(open(CACHE)) if os.path.exists(CACHE) else {}
 kv = dict(c.execute("select substr(key,8), value from kv where key like 'result:%'"))

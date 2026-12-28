@@ -1,19 +1,23 @@
-//! Post-hoc labelling passes (spec section 8.2): for every candidate, three Haiku calls with web search at 2 h,
-//! 12 h and 48 h after the move started record whether a public explanation has appeared by then. This is the
-//! dataset the run exists to produce ("unexplained at minute 6, explained later" is the insider signature), so
-//! no pass is dropped silently: every pass ends `ok`, `failed` or `expired` (with a reason), every status change
-//! is a `label_pass` row in `events` and a JSONL line, and the derived [`Label`] treats anything but a complete
-//! set of answers as [`Label::Incomplete`].
+//! Post-hoc labelling pass (v3 spec section 9, v2 spec section 8.2 for what is unchanged): for every candidate
+//! the investigator schedules (R5 passed, or sampled), one Haiku call with web search at 48 h after the move
+//! started records whether a public explanation has appeared by then. This is the dataset the run exists to
+//! produce ("unexplained at minute 6, explained later" is the insider signature), so no pass is dropped silently:
+//! every pass ends `ok`, `failed` or `expired` (with a reason), every status change is a `label_pass` row in
+//! `events` and a JSONL line, and the derived [`Label`] treats anything but an answered pass as
+//! [`Label::Incomplete`].
 //!
-//! - [`schedule`] writes the three `pending` rows when the candidate is created.
+//! - [`schedule`] writes the `pending` row (idempotent: a candidate investigated twice gets one row).
 //! - [`run_due`] works through due rows (at most [`BATCH`] per call, oldest first). A day-cap hit parks the row as
 //!   `cap_deferred` (retried after the next UTC midnight) and stops the batch; other errors retry every
 //!   [`RETRY_S`] up to [`MAX_ATTEMPTS`] attempts; a row more than [`OVERDUE_EXPIRE_S`] past due, or any row once
 //!   the run cap is hit, is `expired`.
-//! - [`derive`] and [`label_of`] turn the passes and the P3 search review into the final label.
+//! - [`derive`] and [`label_of`] turn the pass and the candidate's dossier (`dossiers.already_explained`) into
+//!   the final label.
+
+use std::time::Duration;
 
 use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension, ToSql, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -22,13 +26,15 @@ use crate::kalshi::Client;
 use crate::llm::{web_fetch_tool, web_search_tool, CallOpts, Llm, LlmError, Model};
 use crate::run::day_start;
 
-/// Seconds after the move start at which pass 1, 2 and 3 are due.
-pub const PASS_OFFSETS_S: [i64; 3] = [2 * 3600, 12 * 3600, 48 * 3600];
+/// Seconds after the move start at which each pass is due: one pass, at 48 h.
+pub const PASS_OFFSETS_S: [i64; 1] = [48 * 3600];
 /// Web search allowance (`max_uses`) per pass. Higher than the one or two searches a pass needs: Haiku sometimes
 /// sends a malformed first `web_search` input, which returns `invalid_tool_input` yet still counts against `max_uses`,
 /// and with a tight limit the retry hits `max_uses_exceeded`. Failed attempts are not billed; only searches that
 /// succeed (`usage.server_tool_use.web_search_requests`) cost anything.
-pub const PASS_SEARCHES: [u32; 3] = [2, 2, 3];
+pub const PASS_SEARCHES: [u32; 1] = [3];
+/// Per-request HTTP timeout of a label call (spec 6.1: 300 s for a Haiku call with server tools).
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// A pass this long past its due time is not worth answering any more (the answer would not be "as of" its pass).
 pub const OVERDUE_EXPIRE_S: i64 = 7 * 86_400;
 /// Failed attempts after which a pass is `failed`.
@@ -40,19 +46,23 @@ pub const BATCH: i64 = 10;
 
 const MAX_TOKENS: u32 = 800;
 
-/// Write the three `pending` passes of a candidate (inside the transaction that inserts the candidate).
+/// Write the `pending` pass rows of a candidate (one per [`PASS_OFFSETS_S`] entry). Called by the investigator
+/// when R5 passes or the candidate is sampled; takes a plain `&Connection` (a `&Transaction` derefs to one) so
+/// it works inside or outside a transaction. `INSERT OR IGNORE` on `UNIQUE(candidate_id, pass)` makes it
+/// idempotent: returns the rows inserted, 0 on a repeat, and never resets a pass that already ran.
 pub fn schedule(
-    tx: &Transaction<'_>,
+    conn: &Connection,
     candidate_id: i64,
     move_start_ts: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<usize> {
+    let mut inserted = 0;
     for (i, offset) in PASS_OFFSETS_S.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO labels (candidate_id, pass, due_ts, status) VALUES (?1, ?2, ?3, 'pending')",
+        inserted += conn.execute(
+            "INSERT OR IGNORE INTO labels (candidate_id, pass, due_ts, status) VALUES (?1, ?2, ?3, 'pending')",
             params![candidate_id, i as i64 + 1, move_start_ts + offset],
         )?;
     }
-    Ok(())
+    Ok(inserted)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -183,15 +193,15 @@ pub fn user_prompt(ctx: &LabelContext) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Label {
-    /// The P3 search review already found a public explanation.
+    /// The dossier (the Haiku research call at decision time) already found a public explanation.
     ExplainedAtReview,
-    /// A pass found an explanation published before the move started.
+    /// The pass found an explanation published before the move started.
     ExplainedBeforeMove,
-    /// A pass found an explanation published during or after the move, or of unknown timing.
+    /// The pass found an explanation published during or after the move, or of unknown timing.
     ExplainedLater,
-    /// All three passes answered and none found an explanation.
+    /// Every scheduled pass answered and none found an explanation.
     NeverExplained,
-    /// Passes are missing (pending, deferred, failed, expired) and no answer explains the move.
+    /// The pass is missing (not scheduled, pending, deferred, failed, expired) and no answer explains the move.
     Incomplete,
 }
 
@@ -215,9 +225,10 @@ pub struct PassRow {
     pub timing: Option<String>,
 }
 
-/// Spec 8.2. `review_explained` is the P3 search review's `explained_by_public_info`, true only when it named a
-/// URL-bearing explaining source ([`label_of`]); a pass's `explained` is stored true only with a source URL
-/// (a pass that said explained without one is stored `explained = 0`, reason `explained_no_source`).
+/// v2 spec 8.2 with v3's one pass. `review_explained` is the dossier's `already_explained`, true only when it
+/// named a URL-bearing explaining source ([`label_of`]); a pass's `explained` is stored true only with a source
+/// URL (a pass that said explained without one is stored `explained = 0`, reason `explained_no_source`).
+/// `NeverExplained` needs every scheduled pass (`PASS_OFFSETS_S.len()`, so the one pass) answered `ok`.
 pub fn derive(review_explained: Option<bool>, passes: &[PassRow]) -> Label {
     if review_explained == Some(true) {
         return Label::ExplainedAtReview;
@@ -241,8 +252,8 @@ pub fn derive(review_explained: Option<bool>, passes: &[PassRow]) -> Label {
     Label::Incomplete
 }
 
-/// True when a `sonnet_reviews.sources_json` (`{"explaining": [...], "other": [...]}`) names at least one
-/// explaining source with a non-empty URL.
+/// True when a `dossiers.sources_json` (`{"explaining": [Source...], "expectation": [Source...]}`) names at
+/// least one explaining source with a non-empty `url`.
 pub fn has_explaining_url(sources_json: Option<&str>) -> bool {
     sources_json
         .and_then(|j| serde_json::from_str::<Value>(j).ok())
@@ -253,22 +264,21 @@ pub fn has_explaining_url(sources_json: Option<&str>) -> bool {
         })
 }
 
-/// The derived label of a candidate from its stored passes and its P3 search review (the newest one). The review
-/// counts as explained only when it said so and named an explaining source with a URL.
+/// The derived label of a candidate from its stored pass and its dossier (one per candidate; `None` when the
+/// candidate has none, i.e. R5 failed unsampled or no dossier was built). The dossier counts as explained only
+/// when `already_explained = 1` and it named an explaining source with a URL.
 pub fn label_of(conn: &Connection, candidate_id: i64) -> rusqlite::Result<Label> {
     let review: Option<bool> = conn
         .query_row(
-            "SELECT explained_by_public_info, sources_json FROM sonnet_reviews
-             WHERE candidate_id = ?1 AND kind = 'search' ORDER BY id DESC LIMIT 1",
+            "SELECT already_explained, sources_json FROM dossiers WHERE candidate_id = ?1",
             [candidate_id],
             |r| {
-                let said: Option<bool> = r.get(0)?;
+                let said: i64 = r.get(0)?;
                 let sources: Option<String> = r.get(1)?;
-                Ok(said.map(|e| e && has_explaining_url(sources.as_deref())))
+                Ok(said == 1 && has_explaining_url(sources.as_deref()))
             },
         )
-        .optional()?
-        .flatten();
+        .optional()?;
     let mut stmt = conn.prepare(
         "SELECT status, explained, timing FROM labels WHERE candidate_id = ?1 ORDER BY pass",
     )?;
@@ -463,7 +473,8 @@ async fn context(
     })
 }
 
-/// The answer of pass `pass - 1`, when that pass is `ok`.
+/// The answer of pass `pass - 1`, when that pass is `ok`. Always `None` with v3's single pass; kept so a later
+/// run can add passes back without touching the prompt.
 fn previous_reply(conn: &Connection, candidate_id: i64, pass: i64) -> Option<LabelReply> {
     if pass <= 1 {
         return None;
@@ -604,11 +615,13 @@ pub async fn run_due(
         let previous = previous_reply(deps.conn, row.candidate_id, row.pass);
         let ctx = context(deps, row.candidate_id, now, previous).await?;
         let searches = PASS_SEARCHES[(row.pass - 1) as usize];
+        // Haiku, thinking disabled, no effort (v2's proven shape); 300 s per request (spec 6.1).
         let opts = CallOpts {
             tools: vec![web_search_tool(searches), web_fetch_tool(2, 8_000)],
             effort: None,
             search_max_uses: searches,
             deadline_ts: None,
+            timeout: Some(CALL_TIMEOUT),
         };
         let result = llm
             .tool_json_call(

@@ -1,92 +1,96 @@
 //! Policy rules: pure functions and types, no I/O and no database.
 //!
-//! Informed-PIT 2 runs four paper policies side by side on the same candidates:
-//! P0 is the control (the run-1 rules, kept as they were), P1 is the R4 prefilter alone,
-//! P2 adds a Sonnet bars-only review, P3 adds a Sonnet review with web search. The paper
-//! ledger and the investigator call into this module so the rules live in exactly one place.
+//! Informed-PIT 3 runs three paper policies side by side on the same candidates under one prefilter (R5):
+//! Q0 is the rules alone, Q1 adds a Haiku dossier and a Sonnet decision, Q2 the same dossier and a Haiku
+//! decision. Every buy opens two shadow fills (a resting maker order and a taker book walk). The paper
+//! ledger, the maker simulation and the investigator call into this module so the rules live in one place.
 
 use crate::kalshi::Side;
+use crate::llm::Model;
 
-/// R4 prefilter: the side price (cents) must lie in `[R4_MIN_SIDE_C, R4_MAX_SIDE_C]`, both inclusive.
-pub const R4_MIN_SIDE_C: f64 = 45.0;
-pub const R4_MAX_SIDE_C: f64 = 85.0;
-/// R4 prefilter: the market must close at least this many hours from now.
-pub const R4_MIN_HOURS_TO_CLOSE: i64 = 12;
-/// R4 prefilter: a largest single print of this many contracts or more rejects the candidate.
-pub const R4_MAX_PRINT: i64 = 1_000;
-/// Limit orders rest at the side mid, rounded up, plus this many cents.
-pub const LIMIT_OFFSET_C: u32 = 3;
+/// R5 prefilter: the side price (cents) must lie in `[R5_MIN_SIDE_C, R5_MAX_SIDE_C]`, both inclusive.
+pub const R5_MIN_SIDE_C: f64 = 25.0;
+pub const R5_MAX_SIDE_C: f64 = 60.0;
+/// R5 prefilter: the market must close at least this many hours from now.
+pub const R5_MIN_HOURS_TO_CLOSE: i64 = 24;
+/// R5 prefilter: a largest single print of this many contracts or more rejects the candidate.
+pub const R5_MAX_PRINT: i64 = 1_000;
+/// The maker (resting) limit is the side mid, rounded up, plus this many cents.
+pub const LIMIT_MAKER_OFFSET_C: u32 = 2;
+/// The taker (book walk) limit is the side mid, rounded up, plus this many cents.
+pub const LIMIT_TAKER_OFFSET_C: u32 = 3;
 /// Fixed risk per trade in cents (15 USD); contracts = floor(RISK_C / side mid in cents).
 pub const RISK_C: i64 = 1_500;
 /// A fixed-risk size below this many contracts is not worth trading and becomes 0.
 pub const MIN_CONTRACTS: i64 = 5;
-/// Most simultaneously open positions per event for the `Limit` fill rule.
+/// Most simultaneously open positions (open trades plus pending maker orders) per event and policy, counted
+/// per fill kind.
 pub const MAX_OPEN_PER_EVENT: i64 = 2;
-/// P2/P3: Sonnet's probability must beat the limit price (as a fraction) by this margin.
-pub const PROB_MARGIN: f64 = 0.05;
+/// A resting maker order expires this long after it was placed.
+pub const MAKER_WAIT_S: i64 = 4 * 3600;
+/// Q1/Q2: the model's probability must beat the maker limit price (as a fraction) by this margin.
+pub const PROB_MARGIN: f64 = 0.03;
 
-/// Tolerance for float comparisons at exact boundaries (0.65 + 0.05 is 0.7000000000000001).
+/// Tolerance for float comparisons at exact boundaries (0.62 + 0.03 is 0.65 only up to rounding).
 const EPS: f64 = 1e-9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Policy {
-    P0,
-    P1,
-    P2,
-    P3,
+    Q0,
+    Q1,
+    Q2,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReviewKind {
-    BarsV1,
-    BarsV2,
-    Search,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FillRule {
-    /// Run-1 book walk: 25 contracts, max 92 c, 1 open per event.
-    Run1BookWalk,
-    /// Limit at mid + 3, fixed risk sizing, 2 open per event.
-    Limit,
-}
-
-/// The order the investigator runs the policies in: P1 first (it needs no review, so it decides as soon as the
-/// candidate is loaded, spec section 7), then P0, P2 and P3.
-pub const RUN_ORDER: [Policy; 4] = [Policy::P1, Policy::P0, Policy::P2, Policy::P3];
 
 impl Policy {
-    /// Every policy in reporting order (P0..P3); the investigator runs them in [`RUN_ORDER`].
-    pub const ALL: [Policy; 4] = [Policy::P0, Policy::P1, Policy::P2, Policy::P3];
+    /// Every policy in reporting order, which is also the order the investigator runs them in.
+    pub const ALL: [Policy; 3] = [Policy::Q0, Policy::Q1, Policy::Q2];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Policy::P0 => "P0",
-            Policy::P1 => "P1",
-            Policy::P2 => "P2",
-            Policy::P3 => "P3",
+            Policy::Q0 => "Q0",
+            Policy::Q1 => "Q1",
+            Policy::Q2 => "Q2",
         }
     }
 
-    /// P0 is the control and skips the prefilter; the others apply it.
-    pub fn uses_prefilter(self) -> bool {
-        !matches!(self, Policy::P0)
+    /// Q1 and Q2 decide with a model call on the dossier; Q0 decides on the rules alone.
+    pub fn uses_llm(self) -> bool {
+        self.decision_model().is_some()
     }
 
-    /// Which review (if any) the policy needs before it can buy.
-    pub fn review_kind(self) -> Option<ReviewKind> {
+    /// The model that makes the policy's decision, if any.
+    pub fn decision_model(self) -> Option<Model> {
         match self {
-            Policy::P0 => Some(ReviewKind::BarsV1),
-            Policy::P1 => None,
-            Policy::P2 => Some(ReviewKind::BarsV2),
-            Policy::P3 => Some(ReviewKind::Search),
+            Policy::Q0 => None,
+            Policy::Q1 => Some(Model::Sonnet),
+            Policy::Q2 => Some(Model::Haiku),
+        }
+    }
+}
+
+/// How a paper trade was filled: a resting order resolved from the trade tape, or a walk of the live book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FillKind {
+    Maker,
+    Taker,
+}
+
+impl FillKind {
+    pub const ALL: [FillKind; 2] = [FillKind::Maker, FillKind::Taker];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FillKind::Maker => "maker",
+            FillKind::Taker => "taker",
         }
     }
 
-    pub fn fill(self) -> FillRule {
-        match self {
-            Policy::P0 => FillRule::Run1BookWalk,
-            _ => FillRule::Limit,
+    /// The kind stored as `paper_trades.fill_kind` (`maker` or `taker`); `None` for anything else.
+    pub fn parse(s: &str) -> Option<FillKind> {
+        match s {
+            "maker" => Some(FillKind::Maker),
+            "taker" => Some(FillKind::Taker),
+            _ => None,
         }
     }
 }
@@ -101,20 +105,20 @@ pub struct PrefilterInput<'a> {
     pub max_print: i64,
 }
 
-/// R4 prefilter. Returns the first failing check, in this order:
-/// `side_price`, `closes_too_soon`, `data_feed`, `big_print`.
+/// R5 prefilter. Returns the first failing check, in this order:
+/// `side_price`, `closes_too_soon`, `tracker`, `big_print`.
 pub fn prefilter(i: &PrefilterInput) -> Result<(), &'static str> {
     // `contains` is false for NaN, so a missing price fails here.
-    if !(R4_MIN_SIDE_C..=R4_MAX_SIDE_C).contains(&i.side_mid_c) {
+    if !(R5_MIN_SIDE_C..=R5_MAX_SIDE_C).contains(&i.side_mid_c) {
         return Err("side_price");
     }
-    if i.close_ts - i.now < R4_MIN_HOURS_TO_CLOSE * 3600 {
+    if i.close_ts - i.now < R5_MIN_HOURS_TO_CLOSE * 3600 {
         return Err("closes_too_soon");
     }
-    if i.series_tag == "data_feed" {
-        return Err("data_feed");
+    if i.series_tag == "tracker" {
+        return Err("tracker");
     }
-    if i.max_print >= R4_MAX_PRINT {
+    if i.max_print >= R5_MAX_PRINT {
         return Err("big_print");
     }
     Ok(())
@@ -128,10 +132,19 @@ pub fn side_price(direction: Side, yes_mid_c: f64) -> f64 {
     }
 }
 
-/// Limit price in cents: side mid rounded up plus `LIMIT_OFFSET_C`, clamped to 1..=99.
-pub fn limit_c(side_mid_c: f64) -> u32 {
-    let raw = side_mid_c.ceil() as i64 + LIMIT_OFFSET_C as i64;
+fn limit_with_offset(side_mid_c: f64, offset_c: u32) -> u32 {
+    let raw = side_mid_c.ceil() as i64 + offset_c as i64;
     raw.clamp(1, 99) as u32
+}
+
+/// Maker limit price in cents: side mid rounded up plus [`LIMIT_MAKER_OFFSET_C`], clamped to 1..=99.
+pub fn limit_maker_c(side_mid_c: f64) -> u32 {
+    limit_with_offset(side_mid_c, LIMIT_MAKER_OFFSET_C)
+}
+
+/// Taker limit price in cents: side mid rounded up plus [`LIMIT_TAKER_OFFSET_C`], clamped to 1..=99.
+pub fn limit_taker_c(side_mid_c: f64) -> u32 {
+    limit_with_offset(side_mid_c, LIMIT_TAKER_OFFSET_C)
 }
 
 /// Contracts for a fixed `RISK_C` risk at the side mid; 0 when under `MIN_CONTRACTS`.
@@ -153,45 +166,58 @@ pub fn probability_clears(probability: f64, limit_c: u32) -> bool {
     probability >= limit_c as f64 / 100.0 + PROB_MARGIN - EPS
 }
 
-/// The parts of a Sonnet (or Haiku) review the decision needs.
+/// SplitMix64 of `z`: a fixed, well-mixed 64-bit hash (no dependency, same answer on every machine).
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Whether candidate `candidate_id` is in the shadow sample for a failed R5 (`PIT_SAMPLE_NON_R5`): a fixed
+/// hash of the id as a number in `[0, 1)` under `rate`. Deterministic per id, monotone in the rate; a rate of
+/// 0 or less never samples.
+pub fn sampled(candidate_id: i64, rate: f64) -> bool {
+    if rate <= 0.0 {
+        return false;
+    }
+    let u01 = (splitmix64(candidate_id as u64) >> 11) as f64 / (1u64 << 53) as f64;
+    u01 < rate
+}
+
+/// What a Q1/Q2 decision call said, in the policy's terms.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ReviewOutcome {
-    pub decision_buy: bool,
-    pub explained: bool,
-    pub hallucination: bool,
-    pub side_matches: bool,
-    pub ticker_ok: bool,
-    pub probability: Option<f64>,
+pub enum LlmVerdict {
+    /// `buy` with the model's probability that the move's side resolves in its favour.
+    Buy(f64),
+    /// `no_buy` with the model's probability.
+    NoBuy(f64),
+    /// The reply did not validate (decision or probability out of range).
+    BadOutput,
 }
 
 /// Why `decide` declined to buy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// The R4 prefilter failed; carries its reason (`side_price`, ...).
+    /// The R5 prefilter failed; carries its reason (`side_price`, ...).
     Prefilter(&'static str),
-    NoReview,
-    SonnetNoBuy,
-    Hallucination,
-    SonnetSaysExplained,
-    SideMismatch,
-    BadTicker,
-    /// Probability missing on P2/P3.
+    /// Q1/Q2 without a decision call (no dossier, refused or failed call).
+    NoDecision,
+    /// The model said `no_buy`.
+    LlmNoBuy,
+    /// The model's reply did not validate.
     BadOutput,
-    /// Probability does not clear limit + margin (P2/P3).
+    /// The model said `buy` but its probability does not clear limit + margin.
     Probability,
 }
 
 impl Reason {
-    /// The string stored in the ledger, e.g. `prefilter:side_price`, `sonnet_no_buy`.
+    /// The string stored in the ledger, e.g. `prefilter:side_price`, `llm_no_buy`.
     pub fn as_string(&self) -> String {
         match self {
             Reason::Prefilter(why) => format!("prefilter:{why}"),
-            Reason::NoReview => "no_review".into(),
-            Reason::SonnetNoBuy => "sonnet_no_buy".into(),
-            Reason::Hallucination => "hallucination".into(),
-            Reason::SonnetSaysExplained => "sonnet_says_explained".into(),
-            Reason::SideMismatch => "side_mismatch".into(),
-            Reason::BadTicker => "bad_ticker".into(),
+            Reason::NoDecision => "no_decision".into(),
+            Reason::LlmNoBuy => "llm_no_buy".into(),
             Reason::BadOutput => "bad_output".into(),
             Reason::Probability => "probability".into(),
         }
@@ -200,43 +226,22 @@ impl Reason {
 
 /// Decide whether a policy buys. `Ok(())` = buy.
 ///
-/// P0 ignores the prefilter and the probability and needs a clean review. P1 needs only the
-/// prefilter. P2/P3 need the prefilter, a clean review, and a probability that clears the limit.
+/// Every policy needs the prefilter. Q0 then buys. Q1/Q2 need a decision (`None` is [`Reason::NoDecision`])
+/// that validated, said `buy`, and whose probability clears `limit_c` (the maker limit) plus the margin.
 pub fn decide(
     policy: Policy,
     prefilter: Result<(), &'static str>,
-    review: Option<&ReviewOutcome>,
-    limit: u32,
+    llm: Option<&LlmVerdict>,
+    limit_c: u32,
 ) -> Result<(), Reason> {
-    if policy.uses_prefilter() {
-        prefilter.map_err(Reason::Prefilter)?;
-    }
-    if policy == Policy::P1 {
+    prefilter.map_err(Reason::Prefilter)?;
+    if !policy.uses_llm() {
         return Ok(());
     }
-    let r = review.ok_or(Reason::NoReview)?;
-    if !r.decision_buy {
-        return Err(Reason::SonnetNoBuy);
-    }
-    if r.hallucination {
-        return Err(Reason::Hallucination);
-    }
-    if r.explained {
-        return Err(Reason::SonnetSaysExplained);
-    }
-    if !r.side_matches {
-        return Err(Reason::SideMismatch);
-    }
-    if !r.ticker_ok {
-        return Err(Reason::BadTicker);
-    }
-    if policy == Policy::P0 {
-        return Ok(());
-    }
-    let p = r.probability.ok_or(Reason::BadOutput)?;
-    if probability_clears(p, limit) {
-        Ok(())
-    } else {
-        Err(Reason::Probability)
+    match llm.ok_or(Reason::NoDecision)? {
+        LlmVerdict::BadOutput => Err(Reason::BadOutput),
+        LlmVerdict::NoBuy(_) => Err(Reason::LlmNoBuy),
+        LlmVerdict::Buy(p) if probability_clears(*p, limit_c) => Ok(()),
+        LlmVerdict::Buy(_) => Err(Reason::Probability),
     }
 }

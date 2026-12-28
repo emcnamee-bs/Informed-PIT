@@ -1,8 +1,8 @@
 //! `status.json` for wall tile 15 (spec section 12): built from the database, written atomically every minute.
 //!
-//! Four policies are paper-traded side by side: P0 the run-1 control (run-1 rules and review, run-1 book walk), P1
-//! the R4 prefilter rules alone, P2 the rules plus a Sonnet bars-only review (v2 prompt), P3 the rules plus a
-//! Sonnet review with web search. The headline `verdict` is P3's; `verdicts` and `policies[]` carry all four.
+//! Three policies are paper-traded side by side under the R5 prefilter: Q0 the rules alone, Q1 the rules plus a
+//! Haiku dossier and a Sonnet decision, Q2 the same dossier and a Haiku decision. The headline `verdict` is
+//! Q0's; `verdicts` and `policies[]` carry all three.
 //!
 //! Definitions the tile relies on:
 //! - **lights** (`ok` / `warn` / `down`, or `off` when the phase switches the part off): the watcher, scorer,
@@ -18,19 +18,31 @@
 //! - **today**: candidates created on the current UTC day by status (`decided`, `stale`, `failed`, `queued`);
 //!   `bought_by_policy` counts `policy_decisions` rows with decision `buy` for those candidates;
 //!   `dedup_suppressed` counts suppressed repeat scores.
-//! - **funnel** (run totals): `math_pit` candidates created in the run window, `prefilter_passed` of those the
-//!   ones whose P1 decision row has `prefilter_ok = 1`, `p3_buys` P3 paper trades opened in the run window.
-//! - **trades**: all-policy totals; `settled` counts every settlement, `voids` those that resolved neither
-//!   yes nor no (R21: left out of a verdict's `n`, its range and the win rate). `policies[]` splits the same
-//!   counts per policy (plus `open` and `pnl_c`) next to that policy's verdict.
+//! - **funnel** (run totals, every count on candidates created in the run window): `math_pit` candidates,
+//!   `r5_passed` those whose Q0 decision row has `prefilter_ok = 1` (`prefilter_passed` is the same number
+//!   under its v2 name), `dossiers` real dossiers (`sampled = 0`), `buys` `policy_decisions` rows with decision
+//!   `buy` per policy, `maker_fills` maker orders `filled` or `partial`, `maker_unfilled` orders `unfilled`,
+//!   `taker_refused` buy rows whose taker shadow was refused (reason `taker_refused:<why>`). The v2 key
+//!   `p3_buys` is gone (no P3 exists).
+//! - **trades**: all-policy, all-kind totals; `settled` counts every settlement, `voids` those that resolved
+//!   neither yes nor no (R21: left out of a verdict's `n`, its range and the win rate). `policies[]` splits
+//!   the same counts per policy and fill kind (`maker` and `taker` blocks, each with `open`, `pnl_c` and that
+//!   kind's verdict) and adds `pending_orders`, the policy's resting maker orders.
+//! - **dossier**: over the run window's real dossiers, how many say `already_explained`, how many
+//!   `catalyst_before_close` (a dossier can say both), and `clean` = neither; `q1_q2_agreement` is the share
+//!   of candidates on which both Q1 and Q2 reached a model decision (`llm_decision_id` set on both rows) and
+//!   the two policy rows made the same `buy` / `no_buy` call, `null` with none.
 //! - **labels**: run-window candidates by derived label (`labels::label_of`), and `labels` rows by status
 //!   (`passes_pending` = `pending`, `passes_deferred` = `cap_deferred`).
 //! - **spend**: LLM spend in USD and web searches (`llm_calls.search_count`) today and over the run;
-//!   `search_allowed` is false once day or run spend passes 80 % of its cap (new P3 searches stop).
-//! - **series.days**: one point per UTC day of the run. `open_mtm_c` is the unrealised P&L of positions open at
-//!   the end of that day, marked at the last stored mid (`contracts x mid - cost - fee`). `pnl_cum_c`,
-//!   `win_rate_cum` and the `ci_*` fields are P3's; `pnl_cum_c_by_policy` is the settled P&L up to that day's
-//!   end for each policy. Spend is LLM spend; `net_after_costs_cum_c = pnl_cum_c - spend in cents`.
+//!   `search_allowed` is false once day or run spend passes 80 % of its cap (new dossiers stop).
+//! - **series.days**: one point per UTC day of the run. The funnel fields (`math_pit`, `r5_passed`,
+//!   `dossiers`, `maker_fills`, `maker_unfilled`, `taker_refused`, `buys_by_policy`) count that day's
+//!   candidates (by creation); `agreement_cum` is `q1_q2_agreement` over the run up to that day's end.
+//!   `open_mtm_c` is the unrealised P&L of positions open at the end of that day, marked at the last stored
+//!   mid (`contracts x mid - cost - fee`). `pnl_cum_c`, `win_rate_cum` and the `ci_*` fields are Q0's maker
+//!   fills; `pnl_cum_c_by_policy` is the settled maker P&L up to that day's end for each policy (taker fills
+//!   are left out). Spend is LLM spend; `net_after_costs_cum_c = pnl_cum_c - spend in cents`.
 //! - **score_hist**: scores stored in the last 24 h in 10-point buckets from 40 (empty when there are none).
 
 use std::collections::BTreeMap;
@@ -43,7 +55,7 @@ use serde_json::{json, Value};
 use crate::config::Settings;
 use crate::labels::{self, Label};
 use crate::llm::Model;
-use crate::policy::Policy;
+use crate::policy::{FillKind, Policy};
 use crate::run::{self, day_start, utc_date, Phase, DAY_S, KV_DEDUP_PREFIX, KV_HB_PREFIX};
 
 const HOUR_S: i64 = 3600;
@@ -197,31 +209,104 @@ fn today(conn: &Connection, now: i64) -> rusqlite::Result<Value> {
     }))
 }
 
-/// Funnel counts for run-window candidates and trades whose event (creation, trade opening) falls in
-/// `[from, to)`.
+/// SQL fragment: a candidate `c` created in the run window (`?1`, `?2`) and in `[?3, ?4)`.
+const CAND_IN: &str =
+    "c.created_ts >= ?1 AND c.created_ts < ?2 AND c.created_ts >= ?3 AND c.created_ts < ?4";
+
+/// Funnel counts for run-window candidates created in `[from, to)` (see the module docs).
 fn funnel(conn: &Connection, window: (i64, i64), from: i64, to: i64) -> rusqlite::Result<Value> {
     let (start, end) = window;
-    Ok(json!({
-        "math_pit": count(
-            conn,
-            "SELECT COUNT(*) FROM candidates WHERE created_ts >= ?1 AND created_ts < ?2
-             AND created_ts >= ?3 AND created_ts < ?4",
-            params![start, end, from, to],
-        )?,
-        "prefilter_passed": count(
-            conn,
-            "SELECT COUNT(*) FROM candidates c WHERE c.created_ts >= ?1 AND c.created_ts < ?2
-             AND c.created_ts >= ?3 AND c.created_ts < ?4
+    let p = params![start, end, from, to];
+    let r5_passed = count(
+        conn,
+        &format!(
+            "SELECT COUNT(*) FROM candidates c WHERE {CAND_IN}
              AND EXISTS (SELECT 1 FROM policy_decisions d
-                         WHERE d.candidate_id = c.id AND d.policy = 'P1' AND d.prefilter_ok = 1)",
-            params![start, end, from, to],
-        )?,
-        "p3_buys": count(
+                         WHERE d.candidate_id = c.id AND d.policy = 'Q0' AND d.prefilter_ok = 1)"
+        ),
+        p,
+    )?;
+    let mut buys = serde_json::Map::new();
+    for policy in Policy::ALL {
+        buys.insert(
+            policy.as_str().to_string(),
+            json!(count(
+                conn,
+                &format!(
+                    "SELECT COUNT(*) FROM policy_decisions d JOIN candidates c ON c.id = d.candidate_id
+                     WHERE {CAND_IN} AND d.policy = ?5 AND d.decision = 'buy'"
+                ),
+                params![start, end, from, to, policy.as_str()],
+            )?),
+        );
+    }
+    let orders = |status: &str| {
+        count(
             conn,
-            "SELECT COUNT(*) FROM paper_trades WHERE policy = 'P3' AND opened_ts >= ?1 AND opened_ts < ?2
-             AND opened_ts >= ?3 AND opened_ts < ?4",
-            params![start, end, from, to],
+            &format!(
+                "SELECT COUNT(*) FROM maker_orders o JOIN candidates c ON c.id = o.candidate_id
+                 WHERE {CAND_IN} AND o.status IN ({status})"
+            ),
+            p,
+        )
+    };
+    Ok(json!({
+        "math_pit": count(conn, &format!("SELECT COUNT(*) FROM candidates c WHERE {CAND_IN}"), p)?,
+        "prefilter_passed": r5_passed,
+        "r5_passed": r5_passed,
+        "dossiers": count(
+            conn,
+            &format!(
+                "SELECT COUNT(*) FROM dossiers d JOIN candidates c ON c.id = d.candidate_id
+                 WHERE {CAND_IN} AND d.sampled = 0"
+            ),
+            p,
         )?,
+        "buys": buys,
+        "maker_fills": orders("'filled', 'partial'")?,
+        "maker_unfilled": orders("'unfilled'")?,
+        "taker_refused": count(
+            conn,
+            &format!(
+                "SELECT COUNT(*) FROM policy_decisions d JOIN candidates c ON c.id = d.candidate_id
+                 WHERE {CAND_IN} AND d.decision = 'buy' AND d.reason LIKE 'taker_refused:%'"
+            ),
+            p,
+        )?,
+    }))
+}
+
+/// Share of run-window candidates created before `until` on which Q1 and Q2 both reached a model decision and
+/// their policy rows agree (`buy` / `no_buy`); `None` with no such candidate.
+fn agreement(conn: &Connection, window: (i64, i64), until: i64) -> rusqlite::Result<Option<f64>> {
+    let (start, end) = window;
+    let (n, agree): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(q1.decision = q2.decision), 0) FROM candidates c
+         JOIN policy_decisions q1 ON q1.candidate_id = c.id AND q1.policy = 'Q1' AND q1.llm_decision_id IS NOT NULL
+         JOIN policy_decisions q2 ON q2.candidate_id = c.id AND q2.policy = 'Q2' AND q2.llm_decision_id IS NOT NULL
+         WHERE c.created_ts >= ?1 AND c.created_ts < ?2 AND c.created_ts < ?3",
+        params![start, end, until],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((n > 0).then(|| agree as f64 / n as f64))
+}
+
+/// What the run window's real dossiers found, plus the Q1/Q2 agreement (see the module docs).
+fn dossier_counts(conn: &Connection, window: Option<(i64, i64)>) -> rusqlite::Result<Value> {
+    let (start, end) = window.unwrap_or((0, 0));
+    let (explained, catalyst, clean): (i64, i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(d.already_explained = 1), 0), COALESCE(SUM(d.catalyst_before_close = 1), 0),
+                COALESCE(SUM(d.already_explained = 0 AND d.catalyst_before_close = 0), 0)
+         FROM dossiers d JOIN candidates c ON c.id = d.candidate_id
+         WHERE c.created_ts >= ?1 AND c.created_ts < ?2 AND d.sampled = 0",
+        params![start, end],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(json!({
+        "already_explained": explained,
+        "catalyst_before_close": catalyst,
+        "clean": clean,
+        "q1_q2_agreement": agreement(conn, (start, end), i64::MAX)?,
     }))
 }
 
@@ -274,7 +359,8 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
     while d <= last {
         let day_end = (d + DAY_S).min(last + 1);
         let f = funnel(conn, (start, end), d, d + DAY_S)?;
-        let settled = run::settled_trades(conn, Some(Policy::P3), day_end)?;
+        // The verdict figures are on maker fills (spec section 7); the taker shadow is in `policies[]`.
+        let settled = run::settled_trades(conn, Some(Policy::Q0), Some(FillKind::Maker), day_end)?;
         let v = run::verdict(&settled);
         // Voids are not wins or losses (ruling R21).
         let decided: Vec<_> = settled.iter().filter(|t| !t.void).collect();
@@ -283,10 +369,10 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
         let spend = run::spend_between(conn, start, day_end)?;
         let mut by_policy = serde_json::Map::new();
         for p in Policy::ALL {
-            let pnl: i64 = if p == Policy::P3 {
+            let pnl: i64 = if p == Policy::Q0 {
                 v.pnl_c
             } else {
-                run::settled_trades(conn, Some(p), day_end)?
+                run::settled_trades(conn, Some(p), Some(FillKind::Maker), day_end)?
                     .iter()
                     .map(|t| t.pnl_c)
                     .sum()
@@ -297,7 +383,13 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
             "date": utc_date(d),
             "math_pit": f["math_pit"],
             "prefilter_passed": f["prefilter_passed"],
-            "p3_buys": f["p3_buys"],
+            "r5_passed": f["r5_passed"],
+            "dossiers": f["dossiers"],
+            "maker_fills": f["maker_fills"],
+            "maker_unfilled": f["maker_unfilled"],
+            "taker_refused": f["taker_refused"],
+            "buys_by_policy": f["buys"],
+            "agreement_cum": agreement(conn, (start, end), day_end)?,
             "pnl_cum_c": v.pnl_c,
             "pnl_cum_c_by_policy": by_policy,
             "open_mtm_c": open_mtm_c(conn, day_end)?,
@@ -313,39 +405,73 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
     Ok(days)
 }
 
-/// One entry per policy, P0 first: settled and open trades, voids, settled P&L and the verdict.
-fn policies(conn: &Connection, verdicts: &BTreeMap<Policy, run::Verdict>) -> Result<Vec<Value>> {
+/// One entry per policy, Q0 first: its pending maker orders, then per fill kind the settled and open trades,
+/// voids, settled P&L and that kind's verdict.
+fn policies(
+    conn: &Connection,
+    verdicts: &BTreeMap<(Policy, FillKind), run::Verdict>,
+) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for p in Policy::ALL {
-        let settled = |extra: &str| {
-            count(
+        let mut entry = serde_json::Map::new();
+        entry.insert("policy".into(), json!(p.as_str()));
+        entry.insert(
+            "pending_orders".into(),
+            json!(count(
                 conn,
-                &format!(
-                    "SELECT COUNT(*) FROM settlements s JOIN paper_trades t ON t.id = s.trade_id
-                     WHERE t.policy = ?1 {extra}"
-                ),
+                "SELECT COUNT(*) FROM maker_orders WHERE policy = ?1 AND status = 'pending'",
                 [p.as_str()],
-            )
-        };
-        out.push(json!({
-            "policy": p.as_str(),
-            "settled": settled("")?,
-            "open": count(
-                conn,
-                "SELECT COUNT(*) FROM paper_trades WHERE policy = ?1 AND status = 'open'",
-                [p.as_str()],
-            )?,
-            "voids": settled("AND s.result NOT IN ('yes', 'no')")?,
-            "pnl_c": count(
-                conn,
-                "SELECT COALESCE(SUM(s.pnl_c), 0) FROM settlements s JOIN paper_trades t ON t.id = s.trade_id
-                 WHERE t.policy = ?1",
-                [p.as_str()],
-            )?,
-            "verdict": serde_json::to_value(&verdicts[&p])?,
-        }));
+            )?),
+        );
+        for k in FillKind::ALL {
+            let settled = |extra: &str| {
+                count(
+                    conn,
+                    &format!(
+                        "SELECT COUNT(*) FROM settlements s JOIN paper_trades t ON t.id = s.trade_id
+                         WHERE t.policy = ?1 AND t.fill_kind = ?2 {extra}"
+                    ),
+                    [p.as_str(), k.as_str()],
+                )
+            };
+            entry.insert(
+                k.as_str().into(),
+                json!({
+                    "settled": settled("")?,
+                    "open": count(
+                        conn,
+                        "SELECT COUNT(*) FROM paper_trades WHERE policy = ?1 AND fill_kind = ?2 AND status = 'open'",
+                        [p.as_str(), k.as_str()],
+                    )?,
+                    "voids": settled("AND s.result NOT IN ('yes', 'no')")?,
+                    "pnl_c": count(
+                        conn,
+                        "SELECT COALESCE(SUM(s.pnl_c), 0) FROM settlements s JOIN paper_trades t ON t.id = s.trade_id
+                         WHERE t.policy = ?1 AND t.fill_kind = ?2",
+                        [p.as_str(), k.as_str()],
+                    )?,
+                    "verdict": serde_json::to_value(&verdicts[&(p, k)])?,
+                }),
+            );
+        }
+        out.push(Value::Object(entry));
     }
     Ok(out)
+}
+
+/// The six verdicts as `{"Q0": {"maker": {...}, "taker": {...}}, "Q1": ..., "Q2": ...}` (what
+/// `informed-pit verdict` prints).
+pub fn verdict_json(conn: &Connection, now: i64) -> Result<Value> {
+    let by_kind = run::load_verdicts_by_kind(conn, now)?;
+    let mut out = serde_json::Map::new();
+    for p in Policy::ALL {
+        let mut kinds = serde_json::Map::new();
+        for k in FillKind::ALL {
+            kinds.insert(k.as_str().into(), serde_json::to_value(&by_kind[&(p, k)])?);
+        }
+        out.insert(p.as_str().into(), Value::Object(kinds));
+    }
+    Ok(Value::Object(out))
 }
 
 /// Derived labels of the run-window candidates and the label passes still to run.
@@ -448,13 +574,13 @@ pub fn build(conn: &Connection, settings: &Settings, now: i64) -> Result<Value> 
     let day = window
         .filter(|(s, _)| now >= *s)
         .map(|(s, _)| (now - s) / DAY_S + 1);
-    let funnel_total = match window {
-        Some(w) => funnel(conn, w, i64::MIN, i64::MAX)?,
-        None => json!({"math_pit": 0, "prefilter_passed": 0, "p3_buys": 0}),
-    };
-    let verdicts = run::load_verdicts(conn, now)?;
-    let verdicts_json: BTreeMap<&str, &run::Verdict> =
-        verdicts.iter().map(|(p, v)| (p.as_str(), v)).collect();
+    // Without a run window there is nothing in it: every funnel count is 0.
+    let funnel_total = funnel(conn, window.unwrap_or((0, 0)), i64::MIN, i64::MAX)?;
+    let by_kind = run::load_verdicts_by_kind(conn, now)?;
+    let verdicts_json: BTreeMap<&str, &run::Verdict> = Policy::ALL
+        .iter()
+        .map(|p| (p.as_str(), &by_kind[&(*p, FillKind::Maker)]))
+        .collect();
     let run_since = window.map_or(0, |w| w.0);
     Ok(json!({
         "phase": phase.as_str(),
@@ -475,9 +601,10 @@ pub fn build(conn: &Connection, settings: &Settings, now: i64) -> Result<Value> 
             )?,
             "pnl_c": count(conn, "SELECT COALESCE(SUM(pnl_c), 0) FROM settlements", [])?,
         },
-        "verdict": serde_json::to_value(&verdicts[&Policy::P3])?,
+        "verdict": serde_json::to_value(&by_kind[&(Policy::Q0, FillKind::Maker)])?,
         "verdicts": serde_json::to_value(&verdicts_json)?,
-        "policies": policies(conn, &verdicts)?,
+        "policies": policies(conn, &by_kind)?,
+        "dossier": dossier_counts(conn, window)?,
         "labels": label_counts(conn, window)?,
         "search_allowed": run::search_allowed(conn, settings, now)?,
         "spend": {

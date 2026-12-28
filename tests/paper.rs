@@ -8,7 +8,7 @@ use informed_pit::paper::{
     open_outcome, open_with, settle_due_with, walk_book, OpenOutcome, OpenRequest,
 };
 use informed_pit::policy::Policy;
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -164,8 +164,8 @@ async fn open_trade(
     ticker: &str,
     side: Side,
 ) -> anyhow::Result<Option<i64>> {
-    // Run-1 semantics: P0, 25 contracts, 92c, one open trade per event.
-    open_for(fx, Policy::P0, candidate_id, ticker, side, 1).await
+    // Q0 with the old run-1 book-walk limits: 25 contracts, 92c, one open trade per event.
+    open_for(fx, Policy::Q0, candidate_id, ticker, side, 1).await
 }
 
 async fn open_for(
@@ -331,7 +331,7 @@ async fn no_liquidity_refusal_records_the_book() {
     mock_book(&fx.server, "M-1", &[(30, 10)]).await;
     let client = Client::with_base(&fx.http, &fx.server.uri());
     let req = OpenRequest {
-        policy: Policy::P2,
+        policy: Policy::Q2,
         candidate_id: 1,
         ticker: "M-1",
         side: Side::Yes,
@@ -520,44 +520,81 @@ async fn failed_market_fetch_is_a_settlement_error() {
 }
 
 #[tokio::test]
-async fn third_open_trade_in_event_refused_per_policy() {
+async fn taker_exposure_ignores_maker_rows() {
+    // REVIEW FOCUS 6: the taker shadow counts its own trades only.
     let fx = fx().await;
     for t in ["M-1", "M-2", "M-3"] {
         mock_market(&fx.server, t, "EV-A", NOW + 3600, "").await;
         mock_book(&fx.server, t, &[(40, 30)]).await;
     }
     let cap = 2;
+    // Q0 already has two open maker trades and a pending maker order in EV-A.
     for (cand, t) in [(1, "M-1"), (2, "M-2")] {
-        assert!(open_for(&fx, Policy::P1, cand, t, Side::Yes, cap)
+        fx.conn
+            .execute(
+                "INSERT INTO paper_trades (candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c,
+                     avg_price_c, levels_json, close_ts, opened_ts, status, fill_kind)
+                 VALUES (?1, 'Q0', 'EV-A', ?2, 'yes', 10, 440, 0, 44.0, '[[44,10]]', ?3, ?4, 'open', 'maker')",
+                params![cand, t, NOW + 3600, NOW],
+            )
+            .unwrap();
+    }
+    fx.conn
+        .execute(
+            "INSERT INTO maker_orders (candidate_id, policy, event_ticker, ticker, series_ticker, side, limit_c, size,
+                 placed_ts, expires_ts, close_ts, last_checked_ts)
+             VALUES (3, 'Q0', 'EV-A', 'M-3', 'M', 'yes', 44, 10, ?1, ?2, ?3, ?1)",
+            params![NOW, NOW + 4 * 3600, NOW + 3600],
+        )
+        .unwrap();
+    let id = open_for(&fx, Policy::Q0, 3, "M-3", Side::Yes, cap)
+        .await
+        .unwrap()
+        .expect("maker rows do not count against the taker shadow");
+    let kind: String = fx
+        .conn
+        .query_row(
+            "SELECT fill_kind FROM paper_trades WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kind, "taker");
+    assert_eq!(trade_count(&fx.conn), 3);
+    assert!(!log_text(&fx).contains("event_exposure"));
+
+    // Two open taker trades do block the third, per policy.
+    for (cand, t) in [(1, "M-1"), (2, "M-2")] {
+        assert!(open_for(&fx, Policy::Q1, cand, t, Side::Yes, cap)
             .await
             .unwrap()
             .is_some());
     }
-    // P1 already holds 2 open trades in EV-A: the third is refused.
-    assert!(open_for(&fx, Policy::P1, 3, "M-3", Side::Yes, cap)
+    // Q1 already holds 2 open trades in EV-A: the third is refused.
+    assert!(open_for(&fx, Policy::Q1, 3, "M-3", Side::Yes, cap)
         .await
         .unwrap()
         .is_none());
-    assert_eq!(trade_count(&fx.conn), 2);
+    assert_eq!(trade_count(&fx.conn), 5);
     let log = log_text(&fx);
     assert!(log.contains("event_exposure"));
-    assert!(log.contains("\"policy\":\"P1\""));
-    // P2 has its own exposure on the same event and still opens.
-    let id = open_for(&fx, Policy::P2, 3, "M-3", Side::Yes, cap)
+    assert!(log.contains("\"policy\":\"Q1\""));
+    // Q2 has its own exposure on the same event and still opens.
+    let id = open_for(&fx, Policy::Q2, 3, "M-3", Side::Yes, cap)
         .await
         .unwrap()
-        .expect("P2 opens on the same event");
+        .expect("Q2 opens on the same event");
     let policy: String = fx
         .conn
         .query_row("SELECT policy FROM paper_trades WHERE id = ?1", [id], |r| {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(policy, "P2");
+    assert_eq!(policy, "Q2");
     let p1_open: i64 = fx
         .conn
         .query_row(
-            "SELECT COUNT(*) FROM paper_trades WHERE policy = 'P1' AND status = 'open'",
+            "SELECT COUNT(*) FROM paper_trades WHERE policy = 'Q1' AND status = 'open'",
             [],
             |r| r.get(0),
         )
@@ -571,7 +608,7 @@ async fn settlement_fetches_each_ticker_once() {
     mock_market(&fx.server, "M-1", "EV-A", NOW + 3600, "").await;
     mock_book(&fx.server, "M-1", &[(40, 30)]).await;
     // Two policies hold a trade on the same market.
-    for (policy, cand) in [(Policy::P1, 1), (Policy::P2, 2)] {
+    for (policy, cand) in [(Policy::Q1, 1), (Policy::Q2, 2)] {
         open_for(&fx, policy, cand, "M-1", Side::Yes, 2)
             .await
             .unwrap()
@@ -605,7 +642,7 @@ async fn limit_fill_under_min_contracts_is_refused() {
     mock_book(&fx.server, "M-1", &[(37, 3), (30, 50)]).await;
     let client = Client::with_base(&fx.http, &fx.server.uri());
     let req = OpenRequest {
-        policy: Policy::P2,
+        policy: Policy::Q2,
         candidate_id: 1,
         ticker: "M-1",
         side: Side::Yes,

@@ -10,16 +10,18 @@ use informed_pit::db;
 use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
 use informed_pit::investigate::Deps;
-use informed_pit::kalshi::Client;
+use informed_pit::kalshi::{Client, Side};
+use informed_pit::maker::{self, PlaceOutcome, PlaceRequest};
 use informed_pit::news::NewsEndpoints;
-use informed_pit::policy::Policy;
+use informed_pit::policy::{FillKind, Policy};
 use informed_pit::run::{self, Phase, SettledTrade};
 use informed_pit::universe::UniverseRules;
 use informed_pit::{report, status};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use tempfile::TempDir;
-use wiremock::MockServer;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// 2026-11-18 14:00:00 UTC: the run starts here in these tests.
 const START: i64 = 1_795_010_400;
@@ -66,12 +68,12 @@ fn candidate(conn: &Connection, id: i64, event: &str, status: &str, created: i64
     .unwrap();
 }
 
-/// An open P0 paper trade; returns its id.
+/// An open Q0 paper trade; returns its id.
 fn trade(conn: &Connection, candidate_id: i64, event: &str, contracts: i64, opened: i64) -> i64 {
-    trade_for(conn, "P0", candidate_id, event, contracts, opened)
+    trade_for(conn, "Q0", candidate_id, event, contracts, opened)
 }
 
-/// An open paper trade for `policy`; returns its id.
+/// An open maker-filled paper trade for `policy` (the verdict's kind); returns its id.
 fn trade_for(
     conn: &Connection,
     policy: &str,
@@ -80,14 +82,110 @@ fn trade_for(
     contracts: i64,
     opened: i64,
 ) -> i64 {
+    trade_kind(
+        conn,
+        policy,
+        FillKind::Maker,
+        candidate_id,
+        event,
+        contracts,
+        opened,
+    )
+}
+
+/// An open paper trade for `policy` with an explicit fill kind; returns its id.
+fn trade_kind(
+    conn: &Connection,
+    policy: &str,
+    kind: FillKind,
+    candidate_id: i64,
+    event: &str,
+    contracts: i64,
+    opened: i64,
+) -> i64 {
     conn.execute(
         "INSERT INTO paper_trades (candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
-                                   levels_json, close_ts, opened_ts)
-         VALUES (?1, ?5, ?2, ?2 || '-M', 'yes', ?3, ?3 * 60, 0, 60, '[]', ?4 + 86400, ?4)",
-        params![candidate_id, event, contracts, opened, policy],
+                                   levels_json, close_ts, opened_ts, fill_kind)
+         VALUES (?1, ?5, ?2, ?2 || '-M', 'yes', ?3, ?3 * 60, 0, 60, '[]', ?4 + 86400, ?4, ?6)",
+        params![candidate_id, event, contracts, opened, policy, kind.as_str()],
     )
     .unwrap();
     conn.last_insert_rowid()
+}
+
+/// A pending Q0 maker order (YES at `limit_c` for `size` contracts) placed at `placed`; returns its id.
+#[allow(clippy::too_many_arguments)]
+fn maker_order(
+    conn: &Connection,
+    log: &EventLog,
+    candidate_id: i64,
+    event: &str,
+    ticker: &str,
+    limit_c: u32,
+    size: i64,
+    placed: i64,
+    close_ts: i64,
+) -> i64 {
+    let req = PlaceRequest {
+        policy: Policy::Q0,
+        candidate_id,
+        event_ticker: event,
+        ticker,
+        series_ticker: "KXTEST",
+        side: Side::Yes,
+        limit_c,
+        size,
+        close_ts,
+        now: placed,
+    };
+    match maker::place(conn, log, &req).unwrap() {
+        PlaceOutcome::Placed(id) => id,
+        other => panic!("expected Placed, got {other:?}"),
+    }
+}
+
+/// One print on the tape, as the watcher stores it.
+fn print(conn: &Connection, ticker: &str, ts: i64, yes_price_c: f64, count: f64) {
+    conn.execute(
+        "INSERT INTO trades (trade_id, ticker, ts, yes_price_c, count, taker_side)
+         VALUES ('tr-' || ?1 || '-' || ?2, ?1, ?2, ?3, ?4, 'yes')",
+        params![ticker, ts, yes_price_c, count],
+    )
+    .unwrap();
+}
+
+/// `(status, filled, trade_id)` of a maker order.
+fn order_state(conn: &Connection, id: i64) -> (String, i64, Option<i64>) {
+    conn.query_row(
+        "SELECT status, filled, trade_id FROM maker_orders WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap()
+}
+
+fn iso(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// A finalized market with `result` at `GET /markets/{ticker}` (the settlement pass reads it).
+async fn mock_market(server: &MockServer, ticker: &str, event: &str, close_ts: i64, result: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("/markets/{ticker}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"market": {
+            "ticker": ticker, "event_ticker": event, "title": "t", "yes_sub_title": "s",
+            "close_time": iso(close_ts), "status": "finalized", "result": result,
+            "yes_bid_dollars": "0.4000", "yes_ask_dollars": "0.4500", "last_price_dollars": "0.4200",
+            "volume_fp": "10.00", "volume_24h_fp": "5.00", "open_interest_fp": "7.00"
+        }})))
+        .mount(server)
+        .await;
+}
+
+fn count(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
 fn settle(conn: &Connection, trade_id: i64, pnl_c: i64, ts: i64) {
@@ -123,11 +221,12 @@ fn st(trades: &[(&str, i64, i64)]) -> Vec<SettledTrade> {
             contracts: *contracts,
             pnl_c: *pnl_c,
             void: false,
+            fill_kind: FillKind::Maker,
         })
         .collect()
 }
 
-/// A `policy_decisions` row (`prefilter_ok` only matters for P1's row).
+/// A `policy_decisions` row (`prefilter_ok` only matters for Q0's row).
 fn pdec(
     conn: &Connection,
     candidate_id: i64,
@@ -143,48 +242,168 @@ fn pdec(
     .unwrap();
 }
 
+/// A `dossiers` row for a candidate (the flags the status feed counts; the rest filled with fixed values).
+fn dossier_row(
+    conn: &Connection,
+    candidate_id: i64,
+    already_explained: i64,
+    catalyst_before_close: i64,
+    expectation: &str,
+    sampled: i64,
+) {
+    conn.execute(
+        "INSERT INTO dossiers (candidate_id, ts, already_explained, catalyst_before_close, catalyst_json,
+                               public_expectation, expectation_basis, market_type, summary, sources_json,
+                               searches_used, sampled)
+         VALUES (?1, ?2, ?3, ?4, CASE WHEN ?4 = 1 THEN '{\"what\":\"vote\",\"when_utc\":null,\"source\":null}' END,
+                 ?5, 'basis', 'scheduled_decision', 'summary',
+                 '{\"explaining\":[{\"url\":\"https://x.test/a\",\"title\":\"A\",\"timing\":\"before\"}],\"expectation\":[]}',
+                 2, ?6)",
+        params![
+            candidate_id,
+            START + 20,
+            already_explained,
+            catalyst_before_close,
+            expectation,
+            sampled
+        ],
+    )
+    .unwrap();
+}
+
+/// A `decisions_llm` row; returns its id.
+fn llm_decision(conn: &Connection, candidate_id: i64, policy: &str, decision: &str) -> i64 {
+    conn.execute(
+        "INSERT INTO decisions_llm (candidate_id, policy, ts, decision, probability, catalyst_used, reason)
+         VALUES (?1, ?2, ?3, ?4, 0.5, 1, 'because')",
+        params![candidate_id, policy, START + 30, decision],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+/// A policy row that reached the model: the `decisions_llm` row and the `policy_decisions` row pointing at it.
+fn llm_pdec(conn: &Connection, candidate_id: i64, policy: &str, decision: &str) {
+    let id = llm_decision(conn, candidate_id, policy, decision);
+    pdec(conn, candidate_id, policy, START + 40, None, decision);
+    conn.execute(
+        "UPDATE policy_decisions SET llm_decision_id = ?1 WHERE candidate_id = ?2 AND policy = ?3",
+        params![id, candidate_id, policy],
+    )
+    .unwrap();
+}
+
+/// A maker order in a given state, inserted directly; returns its id.
+fn maker_order_row(
+    conn: &Connection,
+    candidate_id: i64,
+    policy: &str,
+    event: &str,
+    limit_c: u32,
+    status: &str,
+    placed: i64,
+) -> i64 {
+    conn.execute(
+        "INSERT INTO maker_orders (candidate_id, policy, event_ticker, ticker, series_ticker, side, limit_c, size,
+                                   filled, placed_ts, expires_ts, close_ts, last_checked_ts, status, resolved_ts)
+         VALUES (?1, ?2, ?3, ?3 || '-M', 'KXTEST', 'yes', ?4, 20,
+                 CASE ?5 WHEN 'filled' THEN 20 WHEN 'partial' THEN 7 ELSE 0 END,
+                 ?6, ?6 + 14400, ?6 + 86400, ?6, ?5, CASE WHEN ?5 = 'pending' THEN NULL ELSE ?6 + 3600 END)",
+        params![candidate_id, policy, event, limit_c, status, placed],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
 #[test]
-fn funnel_counts() {
+fn funnel_counts_r5_dossiers_fills_and_refusals() {
     let f = started();
     let c = &f.conn;
     // Before the run: not counted anywhere in the funnel.
     candidate(c, 99, "EV0", "decided", START - DAY);
-    pdec(c, 99, "P1", START - DAY + 10, Some(1), "buy");
-    // Five decided candidates in the window: P1's prefilter passes for 3 of them, P3 buys one, P0 and P1 one each.
+    pdec(c, 99, "Q0", START - DAY + 10, Some(1), "buy");
+    dossier_row(c, 99, 0, 0, "silent", 0);
+    maker_order_row(c, 99, "Q0", "EV0", 50, "filled", START - DAY + 20);
+    // Five decided candidates in the window: Q0's prefilter (R5) passes for 3 of them, Q0 buys one (with its
+    // trade), Q1 and Q2 one each.
     for (id, ok) in [(1, 0), (2, 0), (3, 1), (4, 1), (5, 1)] {
         candidate(c, id, &format!("EV{id}"), "decided", START + 100 * id);
-        pdec(c, id, "P1", START + 100 * id + 10, Some(ok), "no_buy");
-        pdec(c, id, "P3", START + 100 * id + 20, None, "no_buy");
+        pdec(c, id, "Q0", START + 100 * id + 10, Some(ok), "no_buy");
+        pdec(c, id, "Q2", START + 100 * id + 20, None, "no_buy");
     }
     // A queued, a stale and a failed candidate.
     candidate(c, 6, "EV6", "queued", START + 600);
     candidate(c, 7, "EV7", "stale", START + 700);
     candidate(c, 8, "EV8", "failed", START + 800);
+    // Q2 bought candidate 3 but the taker shadow was refused (the maker order rests).
     c.execute(
-        "UPDATE policy_decisions SET decision = 'buy' WHERE candidate_id = 3 AND policy = 'P3'",
+        "UPDATE policy_decisions SET decision = 'buy', reason = 'taker_refused:no_liquidity'
+         WHERE candidate_id = 3 AND policy = 'Q2'",
         [],
     )
     .unwrap();
     c.execute(
-        "UPDATE policy_decisions SET decision = 'buy' WHERE candidate_id = 4 AND policy = 'P1'",
+        "UPDATE policy_decisions SET decision = 'buy', reason = 'ok' WHERE candidate_id = 4 AND policy = 'Q0'",
         [],
     )
     .unwrap();
-    pdec(c, 1, "P0", START + 130, None, "buy");
-    trade_for(c, "P3", 3, "EV3", 25, START + 360);
-    trade_for(c, "P0", 1, "EV1", 25, START + 140);
+    pdec(c, 1, "Q1", START + 130, None, "buy");
+    trade_for(c, "Q0", 4, "EV4", 25, START + 460);
+    trade_for(c, "Q1", 1, "EV1", 25, START + 140);
+    // Dossiers: two real ones and a sampled shadow (not counted).
+    dossier_row(c, 3, 0, 1, "favours_move", 0);
+    dossier_row(c, 4, 1, 0, "silent", 0);
+    dossier_row(c, 5, 0, 0, "silent", 1);
+    // Maker orders: one filled, one partial (a fill), one unfilled, one still pending.
+    maker_order_row(c, 4, "Q0", "EV4", 48, "filled", START + 450);
+    maker_order_row(c, 1, "Q1", "EV1", 48, "partial", START + 135);
+    maker_order_row(c, 3, "Q2", "EV3", 48, "unfilled", START + 330);
+    maker_order_row(c, 5, "Q0", "EV5", 48, "pending", START + 530);
 
     let s = status::build(c, &f.settings, START + 3600).unwrap();
-    assert_eq!(
-        s["funnel"],
-        serde_json::json!({"math_pit": 8, "prefilter_passed": 3, "p3_buys": 1})
-    );
+    let expected = serde_json::json!({
+        "math_pit": 8,
+        "prefilter_passed": 3,
+        "r5_passed": 3,
+        "dossiers": 2,
+        "buys": {"Q0": 1, "Q1": 1, "Q2": 1},
+        "maker_fills": 2,
+        "maker_unfilled": 1,
+        "taker_refused": 1
+    });
+    assert_eq!(s["funnel"], expected);
+    assert!(s["funnel"].get("p3_buys").is_none());
     let day = &s["series"]["days"][0];
+    for key in [
+        "math_pit",
+        "prefilter_passed",
+        "r5_passed",
+        "dossiers",
+        "maker_fills",
+        "maker_unfilled",
+        "taker_refused",
+    ] {
+        assert_eq!(day[key], expected[key], "{key}");
+    }
+    assert_eq!(day["buys_by_policy"], expected["buys"]);
+    assert!(day.get("to_sonnet").is_none() && day.get("p3_buys").is_none());
+    // Nothing reached both models: no agreement figure yet.
+    assert!(day["agreement_cum"].is_null());
+    assert!(s["dossier"]["q1_q2_agreement"].is_null());
     assert_eq!(
-        (&day["math_pit"], &day["prefilter_passed"], &day["p3_buys"]),
-        (&Value::from(8), &Value::from(3), &Value::from(1))
+        s["dossier"],
+        serde_json::json!({
+            "already_explained": 1,
+            "catalyst_before_close": 1,
+            "clean": 0,
+            "q1_q2_agreement": Value::Null
+        })
     );
-    assert!(day.get("to_sonnet").is_none() && day.get("paper_buys").is_none());
+    // One pending order on Q0, none on the others.
+    let p = s["policies"].as_array().unwrap();
+    assert_eq!(p[0]["pending_orders"], 1);
+    assert_eq!(p[1]["pending_orders"], 0);
+    assert_eq!(p[2]["pending_orders"], 0);
     assert_eq!(
         s["today"],
         serde_json::json!({
@@ -193,7 +412,7 @@ fn funnel_counts() {
             "stale": 1,
             "failed": 1,
             "queued": 1,
-            "bought_by_policy": {"P0": 1, "P1": 1, "P2": 0, "P3": 1},
+            "bought_by_policy": {"Q0": 1, "Q1": 1, "Q2": 1},
             "dedup_suppressed": 0
         })
     );
@@ -205,7 +424,7 @@ fn spend_counts_searches() {
     let c = &f.conn;
     let call = |ts: i64, searches: i64| {
         c.execute(
-            "INSERT INTO llm_calls (ts, role, model_requested, status, search_count) VALUES (?1, 'r', 'claude-sonnet-5-5', 'ok', ?2)",
+            "INSERT INTO llm_calls (ts, role, model_requested, status, search_count) VALUES (?1, 'r', 'claude-sonnet-5-6', 'ok', ?2)",
             params![ts, searches],
         )
         .unwrap();
@@ -231,26 +450,24 @@ fn labels_counts_by_label_and_pass_status() {
         )
         .unwrap();
     };
-    // 1: the search review explained it. 2: three answered passes, none explains. 3: passes outstanding.
+    // 1: the dossier explained it. 2: the one pass answered, nothing explains. 3: passes outstanding.
     // 4: a pass explains it (timing unknown -> explained_later). 99: before the run, not counted.
     for id in [1, 2, 3, 4] {
         candidate(c, id, &format!("EV{id}"), "decided", START + 100 * id);
     }
     candidate(c, 99, "EV99", "decided", START - DAY);
-    // Explained at review counts only with a URL-bearing explaining source.
+    // Explained at review counts only with a URL-bearing explaining source in the dossier.
     c.execute(
-        "INSERT INTO sonnet_reviews (candidate_id, ts, decision, kind, explained_by_public_info, sources_json)
-         VALUES (1, ?1, 'no_buy', 'search', 1, ?2)",
+        "INSERT INTO dossiers (candidate_id, ts, already_explained, catalyst_before_close, public_expectation, market_type, sources_json)
+         VALUES (1, ?1, 1, 0, 'silent', 'other', ?2)",
         params![
             START + 150,
-            serde_json::json!({"explaining": [{"url": "https://news.example/1", "title": "One"}], "other": []})
+            serde_json::json!({"explaining": [{"url": "https://news.example/1", "title": "One"}], "expectation": []})
                 .to_string()
         ],
     )
     .unwrap();
-    for n in 1..=3 {
-        pass(2, n, "ok", Some(0));
-    }
+    pass(2, 1, "ok", Some(0));
     pass(3, 1, "pending", None);
     pass(3, 2, "cap_deferred", None);
     pass(3, 3, "pending", None);
@@ -278,48 +495,137 @@ fn policies_series_sums_per_policy() {
     let c = &f.conn;
     candidate(c, 1, "EV1", "decided", START + 100);
     candidate(c, 2, "EV2", "decided", START + 200);
-    let t1 = trade_for(c, "P1", 1, "EV1", 25, START + 300);
-    let t2 = trade_for(c, "P2", 2, "EV2", 10, START + 400);
-    trade_for(c, "P0", 1, "EV1", 5, START + 500); // stays open
+    let t1 = trade_for(c, "Q1", 1, "EV1", 25, START + 300);
+    let t2 = trade_for(c, "Q2", 2, "EV2", 10, START + 400);
+    trade_for(c, "Q0", 1, "EV1", 5, START + 500); // stays open
+                                                  // Q1's taker shadow of the same buy: settled for much more, but a taker fill is not in the maker series.
+    let t1_taker = trade_kind(c, "Q1", FillKind::Taker, 1, "EV1", 25, START + 300);
     settle(c, t1, 100, START + 3600);
+    settle(c, t1_taker, 999, START + 3600);
     settle(c, t2, -50, START + DAY + 60);
+    maker_order_row(c, 2, "Q2", "EV2", 48, "pending", START + 390);
 
     let s = status::build(c, &f.settings, START + DAY + 600).unwrap();
     let days = s["series"]["days"].as_array().unwrap();
     assert_eq!(days.len(), 2);
     assert_eq!(
         days[0]["pnl_cum_c_by_policy"],
-        serde_json::json!({"P0": 0, "P1": 100, "P2": 0, "P3": 0})
+        serde_json::json!({"Q0": 0, "Q1": 100, "Q2": 0})
     );
     assert_eq!(
         days[1]["pnl_cum_c_by_policy"],
-        serde_json::json!({"P0": 0, "P1": 100, "P2": -50, "P3": 0})
+        serde_json::json!({"Q0": 0, "Q1": 100, "Q2": -50})
     );
-    // The single-policy fields are P3's (no P3 trades here).
+    // The single-policy fields are Q0's (no settled Q0 trade here).
     assert_eq!(days[1]["pnl_cum_c"], 0);
 
     let p = s["policies"].as_array().unwrap();
     let names: Vec<_> = p.iter().map(|x| x["policy"].as_str().unwrap()).collect();
-    assert_eq!(names, ["P0", "P1", "P2", "P3"]);
-    let row = |i: usize| {
+    assert_eq!(names, ["Q0", "Q1", "Q2"]);
+    let row = |i: usize, kind: &str| {
+        let k = &p[i][kind];
         (
-            p[i]["settled"].as_i64().unwrap(),
-            p[i]["open"].as_i64().unwrap(),
-            p[i]["voids"].as_i64().unwrap(),
-            p[i]["pnl_c"].as_i64().unwrap(),
+            k["settled"].as_i64().unwrap(),
+            k["open"].as_i64().unwrap(),
+            k["voids"].as_i64().unwrap(),
+            k["pnl_c"].as_i64().unwrap(),
         )
     };
-    assert_eq!(row(0), (0, 1, 0, 0));
-    assert_eq!(row(1), (1, 0, 0, 100));
-    assert_eq!(row(2), (1, 0, 0, -50));
-    assert_eq!(row(3), (0, 0, 0, 0));
-    assert_eq!(p[1]["verdict"]["pnl_c"], 100);
-    assert_eq!(s["verdicts"]["P2"]["pnl_c"], -50);
-    assert_eq!(s["verdict"], s["verdicts"]["P3"]);
-    // Totals stay all-policy.
-    assert_eq!(s["trades"]["settled"], 2);
-    assert_eq!(s["trades"]["pnl_c"], 50);
+    assert_eq!(row(0, "maker"), (0, 1, 0, 0));
+    assert_eq!(row(1, "maker"), (1, 0, 0, 100));
+    assert_eq!(row(2, "maker"), (1, 0, 0, -50));
+    assert_eq!(row(0, "taker"), (0, 0, 0, 0));
+    assert_eq!(row(1, "taker"), (1, 0, 0, 999));
+    assert_eq!(row(2, "taker"), (0, 0, 0, 0));
+    assert_eq!(p[1]["maker"]["verdict"]["pnl_c"], 100);
+    assert_eq!(p[1]["taker"]["verdict"]["pnl_c"], 999);
+    assert_eq!(p[1]["taker"]["verdict"]["n"], 1);
+    assert_eq!(p[2]["pending_orders"], 1);
+    assert_eq!(p[1]["pending_orders"], 0);
+    assert_eq!(s["verdicts"]["Q2"]["pnl_c"], -50);
+    assert_eq!(s["verdicts"]["Q1"], p[1]["maker"]["verdict"]);
+    assert_eq!(s["verdict"], s["verdicts"]["Q0"]);
+    // Totals stay all-policy and all-kind.
+    assert_eq!(s["trades"]["settled"], 3);
+    assert_eq!(s["trades"]["pnl_c"], 1049);
     assert_eq!(s["trades"]["open"], 1);
+}
+
+#[test]
+fn agreement_rate_counts_matching_q1_q2_rows() {
+    let f = started();
+    let c = &f.conn;
+    for id in 1..=5 {
+        candidate(c, id, &format!("EV{id}"), "decided", START + 100 * id);
+        pdec(c, id, "Q0", START + 100 * id + 10, Some(1), "buy");
+    }
+    // 1: both buy (agree). 2: Q1 buy, Q2 no_buy (disagree). 3: Q1 only. 4: both no_buy without a model
+    // decision (R5 failed: not a call either made). 5: Q1 buy, Q2 buy but on day 2.
+    llm_pdec(c, 1, "Q1", "buy");
+    llm_pdec(c, 1, "Q2", "buy");
+    llm_pdec(c, 2, "Q1", "buy");
+    llm_pdec(c, 2, "Q2", "no_buy");
+    llm_pdec(c, 3, "Q1", "buy");
+    pdec(c, 4, "Q1", START + 450, None, "no_buy");
+    pdec(c, 4, "Q2", START + 460, None, "no_buy");
+    c.execute(
+        "UPDATE candidates SET created_ts = ?1 WHERE id = 5",
+        [START + DAY + 100],
+    )
+    .unwrap();
+    llm_pdec(c, 5, "Q1", "no_buy");
+    llm_pdec(c, 5, "Q2", "no_buy");
+    dossier_row(c, 1, 1, 1, "favours_move", 0);
+    dossier_row(c, 2, 0, 1, "against_move", 0);
+    dossier_row(c, 3, 0, 0, "silent", 0);
+
+    let s = status::build(c, &f.settings, START + DAY + 600).unwrap();
+    assert_eq!(s["dossier"]["q1_q2_agreement"], 2.0 / 3.0);
+    assert_eq!(s["dossier"]["already_explained"], 1);
+    assert_eq!(s["dossier"]["catalyst_before_close"], 2);
+    assert_eq!(s["dossier"]["clean"], 1);
+    let days = s["series"]["days"].as_array().unwrap();
+    assert_eq!(days.len(), 2);
+    assert_eq!(days[0]["agreement_cum"], 0.5);
+    assert_eq!(days[1]["agreement_cum"], 2.0 / 3.0);
+    assert_eq!(
+        days[0]["buys_by_policy"],
+        serde_json::json!({"Q0": 4, "Q1": 3, "Q2": 1})
+    );
+    assert_eq!(
+        days[1]["buys_by_policy"],
+        serde_json::json!({"Q0": 1, "Q1": 0, "Q2": 0})
+    );
+    assert_eq!(
+        s["funnel"]["buys"],
+        serde_json::json!({"Q0": 5, "Q1": 3, "Q2": 1})
+    );
+}
+
+#[test]
+fn verdict_json_shape_by_kind() {
+    let f = started();
+    let c = &f.conn;
+    candidate(c, 1, "EV1", "decided", START + 100);
+    let m = trade_kind(c, "Q1", FillKind::Maker, 1, "EV1", 10, START + 200);
+    let t = trade_kind(c, "Q1", FillKind::Taker, 1, "EV1", 12, START + 200);
+    settle(c, m, 100, START + 300);
+    settle(c, t, -40, START + 301);
+    let now = START + 400;
+    let v = status::verdict_json(c, now).unwrap();
+    assert_eq!(keys(&v), set(&["Q0", "Q1", "Q2"]));
+    for p in ["Q0", "Q1", "Q2"] {
+        assert_eq!(keys(&v[p]), set(&["maker", "taker"]), "{p}");
+    }
+    assert_eq!(
+        v["Q1"]["maker"],
+        serde_json::to_value(run::load_verdict(c, Policy::Q1, FillKind::Maker, now).unwrap())
+            .unwrap()
+    );
+    assert_eq!(v["Q1"]["maker"]["pnl_c"], 100);
+    assert_eq!(v["Q1"]["taker"]["pnl_c"], -40);
+    assert_eq!(v["Q0"]["maker"]["label"], "NOT ENOUGH TRADES");
+    assert_eq!(v["Q1"]["taker"]["provisional"], true);
 }
 
 #[test]
@@ -327,7 +633,7 @@ fn series_net_after_costs() {
     let f = started();
     let c = &f.conn;
     candidate(c, 1, "EV1", "decided", START + 100);
-    let t = trade_for(c, "P3", 1, "EV1", 25, START + 200);
+    let t = trade_for(c, "Q0", 1, "EV1", 25, START + 200);
     settle(c, t, 500, START + 3600);
     llm_spend(c, 1.25, START + 50);
     llm_spend(c, 0.75, START + 60);
@@ -392,12 +698,12 @@ fn phase_transitions() {
     assert_eq!(run::phase(c, START + 31 * DAY).unwrap(), Phase::Finished);
     // The verdict is final only once finished.
     assert!(
-        run::load_verdict(c, Policy::P0, START + 29 * DAY)
+        run::load_verdict(c, Policy::Q0, FillKind::Maker, START + 29 * DAY)
             .unwrap()
             .provisional
     );
     assert!(
-        !run::load_verdict(c, Policy::P0, START + 32 * DAY)
+        !run::load_verdict(c, Policy::Q0, FillKind::Maker, START + 32 * DAY)
             .unwrap()
             .provisional
     );
@@ -528,6 +834,7 @@ fn status_has_all_keys() {
             "verdict",
             "verdicts",
             "policies",
+            "dossier",
             "labels",
             "search_allowed",
             "spend",
@@ -565,7 +872,7 @@ fn status_has_all_keys() {
     );
     assert_eq!(
         keys(&s["today"]["bought_by_policy"]),
-        set(&["P0", "P1", "P2", "P3"])
+        set(&["Q0", "Q1", "Q2"])
     );
     assert_eq!(
         keys(&s["trades"]),
@@ -583,20 +890,37 @@ fn status_has_all_keys() {
         "provisional",
     ]);
     assert_eq!(keys(&s["verdict"]), verdict_keys);
-    assert_eq!(keys(&s["verdicts"]), set(&["P0", "P1", "P2", "P3"]));
-    for p in ["P0", "P1", "P2", "P3"] {
+    assert_eq!(keys(&s["verdicts"]), set(&["Q0", "Q1", "Q2"]));
+    for p in ["Q0", "Q1", "Q2"] {
         assert_eq!(keys(&s["verdicts"][p]), verdict_keys, "{p}");
     }
     let policies = s["policies"].as_array().unwrap();
-    assert_eq!(policies.len(), 4);
-    for (row, name) in policies.iter().zip(["P0", "P1", "P2", "P3"]) {
+    assert_eq!(policies.len(), 3);
+    for (row, name) in policies.iter().zip(["Q0", "Q1", "Q2"]) {
         assert_eq!(
             keys(row),
-            set(&["policy", "settled", "open", "voids", "pnl_c", "verdict"])
+            set(&["policy", "pending_orders", "maker", "taker"])
         );
         assert_eq!(row["policy"], name);
-        assert_eq!(keys(&row["verdict"]), verdict_keys);
+        for kind in ["maker", "taker"] {
+            assert_eq!(
+                keys(&row[kind]),
+                set(&["settled", "open", "voids", "pnl_c", "verdict"]),
+                "{name} {kind}"
+            );
+            assert_eq!(keys(&row[kind]["verdict"]), verdict_keys);
+        }
     }
+    assert_eq!(
+        keys(&s["dossier"]),
+        set(&[
+            "already_explained",
+            "catalyst_before_close",
+            "clean",
+            "q1_q2_agreement"
+        ])
+    );
+    assert!(s["dossier"]["q1_q2_agreement"].is_null());
     assert_eq!(
         keys(&s["labels"]),
         set(&[
@@ -623,8 +947,18 @@ fn status_has_all_keys() {
     assert!(s["search_allowed"].is_boolean());
     assert_eq!(
         keys(&s["funnel"]),
-        set(&["math_pit", "prefilter_passed", "p3_buys"])
+        set(&[
+            "math_pit",
+            "prefilter_passed",
+            "r5_passed",
+            "dossiers",
+            "buys",
+            "maker_fills",
+            "maker_unfilled",
+            "taker_refused"
+        ])
     );
+    assert_eq!(keys(&s["funnel"]["buys"]), set(&["Q0", "Q1", "Q2"]));
     assert_eq!(keys(&s["series"]), set(&["days"]));
     assert_eq!(
         keys(&s["series"]["days"][0]),
@@ -632,7 +966,13 @@ fn status_has_all_keys() {
             "date",
             "math_pit",
             "prefilter_passed",
-            "p3_buys",
+            "r5_passed",
+            "dossiers",
+            "maker_fills",
+            "maker_unfilled",
+            "taker_refused",
+            "buys_by_policy",
+            "agreement_cum",
             "pnl_cum_c",
             "pnl_cum_c_by_policy",
             "open_mtm_c",
@@ -646,8 +986,13 @@ fn status_has_all_keys() {
     );
     assert_eq!(
         keys(&s["series"]["days"][0]["pnl_cum_c_by_policy"]),
-        set(&["P0", "P1", "P2", "P3"])
+        set(&["Q0", "Q1", "Q2"])
     );
+    assert_eq!(
+        keys(&s["series"]["days"][0]["buys_by_policy"]),
+        set(&["Q0", "Q1", "Q2"])
+    );
+    assert!(s["series"]["days"][0]["agreement_cum"].is_null());
     assert_eq!(s["phase"], "active");
     assert_eq!(s["day"], 1);
     assert_eq!(s["updated_ts"], START + 600);
@@ -671,10 +1016,10 @@ fn search_light_warns_on_failed_tool_call() {
     let s = status::build(c, &f.settings, now).unwrap();
     assert_eq!(s["lights"]["search"], "ok");
     // One ok tool call and one api_error tool call; a failed call without a search does not count.
-    llm_row(c, now - 120, "claude-sonnet-5-5", "ok", 1);
-    llm_row(c, now - 60, "claude-sonnet-5-5", "api_error", 2);
-    llm_row(c, now - 30, "claude-sonnet-5-5", "api_error", 0);
-    llm_row(c, now - 2 * 3600, "claude-sonnet-5-5", "api_error", 1); // an hour or more ago
+    llm_row(c, now - 120, "claude-sonnet-5-6", "ok", 1);
+    llm_row(c, now - 60, "claude-sonnet-5-6", "api_error", 2);
+    llm_row(c, now - 30, "claude-sonnet-5-6", "api_error", 0);
+    llm_row(c, now - 2 * 3600, "claude-sonnet-5-6", "api_error", 1); // an hour or more ago
     let s = status::build(c, &f.settings, now).unwrap();
     assert_eq!(s["lights"]["search"], "warn");
     assert_eq!(s["lights"]["sonnet"], "warn");
@@ -685,13 +1030,13 @@ fn pause_turn_is_a_success_for_the_search_and_sonnet_lights() {
     let f = fx();
     let c = &f.conn;
     let now = START;
-    llm_row(c, now - 60, "claude-sonnet-5-5", "pause_turn", 1);
+    llm_row(c, now - 60, "claude-sonnet-5-6", "pause_turn", 1);
     let s = status::build(c, &f.settings, now).unwrap();
     assert_eq!(s["lights"]["search"], "ok");
     assert_eq!(s["lights"]["sonnet"], "ok");
     // Only failures in the last hour: down.
     let g = fx();
-    llm_row(&g.conn, now - 60, "claude-sonnet-5-5", "http_error", 1);
+    llm_row(&g.conn, now - 60, "claude-sonnet-5-6", "http_error", 1);
     let s = status::build(&g.conn, &g.settings, now).unwrap();
     assert_eq!(s["lights"]["search"], "down");
 }
@@ -760,7 +1105,7 @@ fn status_lights_and_hist() {
         .unwrap();
     }
     c.execute(
-        "INSERT INTO llm_calls (ts, role, model_requested, status) VALUES (?1, 'r', 'claude-sonnet-5-5', 'http_error')",
+        "INSERT INTO llm_calls (ts, role, model_requested, status) VALUES (?1, 'r', 'claude-sonnet-5-6', 'http_error')",
         [now - 60],
     )
     .unwrap();
@@ -858,22 +1203,27 @@ fn search_allowed_false_at_80_percent() {
     let f = started();
     let c = &f.conn;
     let now = START + 3600;
-    assert_eq!(f.settings.daily_usd_cap, 5.0);
-    assert_eq!(f.settings.run_usd_cap, 100.0);
-    llm_spend(c, 3.99, now - 100);
+    assert_eq!(f.settings.daily_usd_cap, 1.5);
+    assert_eq!(f.settings.run_usd_cap, 48.0);
+    llm_spend(c, 1.19, now - 100);
     assert!(run::search_allowed(c, &f.settings, now).unwrap());
     llm_spend(c, 0.02, now - 50);
     assert!(
         !run::search_allowed(c, &f.settings, now).unwrap(),
-        "day spend over 4.00 of 5.00"
+        "day spend over 1.20 of 1.50 (80 %)"
     );
     // The next UTC day the daily figure starts again.
     assert!(run::search_allowed(c, &f.settings, now + DAY).unwrap());
-    // The run cap binds at 80 % as well (spend so far: 4.01 + 76.50).
-    llm_spend(c, 76.5, START + 60);
-    assert!(!run::search_allowed(c, &f.settings, now + 2 * DAY).unwrap());
+    // The run cap binds at 80 % as well (spend so far: 1.21 + 37.18 = 38.39 of 48).
+    llm_spend(c, 37.18, START + 60);
+    assert!(run::search_allowed(c, &f.settings, now + 2 * DAY).unwrap());
+    llm_spend(c, 0.02, START + 61);
+    assert!(
+        !run::search_allowed(c, &f.settings, now + 2 * DAY).unwrap(),
+        "run spend over 38.40 of 48 (80 %)"
+    );
     assert!(!run::run_cap_hit(c, &f.settings, now + 2 * DAY).unwrap());
-    llm_spend(c, 20.0, START + 120);
+    llm_spend(c, 10.0, START + 120);
     assert!(run::run_cap_hit(c, &f.settings, now + 2 * DAY).unwrap());
 }
 
@@ -882,17 +1232,17 @@ fn run_cap_hit_counts_the_smallest_label_estimate() {
     let f = started();
     let c = &f.conn;
     let now = START + 3600;
-    assert_eq!(f.settings.run_usd_cap, 100.0);
+    assert_eq!(f.settings.run_usd_cap, 48.0);
     assert_eq!(run::MIN_LABEL_ESTIMATE_USD, 0.05);
-    llm_spend(c, 99.94, START + 60);
+    llm_spend(c, 47.94, START + 60);
     assert!(
         !run::run_cap_hit(c, &f.settings, now).unwrap(),
-        "99.94 + 0.05 is under the cap"
+        "47.94 + 0.05 is under the cap"
     );
     llm_spend(c, 0.02, START + 120);
     assert!(
         run::run_cap_hit(c, &f.settings, now).unwrap(),
-        "99.96 + 0.05 passes the cap although spend is under it"
+        "47.96 + 0.05 passes the cap although spend is under it"
     );
 }
 
@@ -995,25 +1345,28 @@ fn report_has_every_section() {
     let f = started();
     let c = &f.conn;
     candidate(c, 7, "EV7", "decided", START + 100);
-    c.execute(
-        "INSERT INTO sonnet_reviews (candidate_id, ts, decision, branch, kind, side, ticker, probability,
-                                     explained_by_public_info, searches_used, sources_json, reasoning)
-         VALUES (7, ?1, 'buy', NULL, 'search', 'yes', 'EV7-M', 0.71, 0, 2,
-                 '[{\"url\":\"https://x.test/a\",\"title\":\"A\"}]', 'no public news found')",
-        [START + 200],
-    )
-    .unwrap();
-    let rid = c.last_insert_rowid();
-    // Decisions inserted out of order: the report lists P0..P3.
-    for p in ["P3", "P1", "P0", "P2"] {
-        pdec(c, 7, p, START + 250, (p == "P1").then_some(1), "no_buy");
+    dossier_row(c, 7, 0, 1, "favours_move", 0);
+    // Decisions inserted out of order: the report lists Q0..Q2.
+    for p in ["Q2", "Q0", "Q1"] {
+        pdec(c, 7, p, START + 250, (p == "Q0").then_some(1), "no_buy");
     }
     c.execute(
-        "UPDATE policy_decisions SET review_id = ?1 WHERE candidate_id = 7 AND policy = 'P3'",
-        [rid],
+        "INSERT INTO decisions_llm (candidate_id, policy, ts, decision, probability, reason)
+         VALUES (7, 'Q2', ?1, 'no_buy', 0.4, 'nothing found')",
+        [START + 240],
     )
     .unwrap();
-    let t = trade_for(c, "P3", 7, "EV7", 25, START + 300);
+    let did = c.last_insert_rowid();
+    c.execute(
+        "UPDATE policy_decisions SET llm_decision_id = ?1 WHERE candidate_id = 7 AND policy = 'Q2'",
+        [did],
+    )
+    .unwrap();
+    llm_decision(c, 7, "Q1", "buy");
+    // Maker orders inserted Q1 before Q0: listed Q0 first.
+    maker_order_row(c, 7, "Q1", "EV7", 48, "pending", START + 260);
+    maker_order_row(c, 7, "Q0", "EV7", 48, "filled", START + 255);
+    let t = trade_for(c, "Q0", 7, "EV7", 25, START + 300);
     settle(c, t, 1000, START + DAY);
     for (n, status, explained) in [(1, "ok", 0), (2, "ok", 1), (3, "pending", -1)] {
         c.execute(
@@ -1025,7 +1378,7 @@ fn report_has_every_section() {
     }
     c.execute(
         "INSERT INTO llm_calls (ts, role, model_requested, status, candidate_id, search_count, resume_index)
-         VALUES (?1, 'search_review', 'claude-sonnet-5-5', 'pause_turn', 7, 1, 0)",
+         VALUES (?1, 'search_review', 'claude-sonnet-5-6', 'pause_turn', 7, 1, 0)",
         [START + 210],
     )
     .unwrap();
@@ -1037,23 +1390,41 @@ fn report_has_every_section() {
 
     let pd = trail["policy_decisions"].as_array().unwrap();
     let order: Vec<_> = pd.iter().map(|r| r["policy"].as_str().unwrap()).collect();
-    assert_eq!(order, ["P0", "P1", "P2", "P3"]);
-    assert_eq!(pd[1]["prefilter_ok"], 1);
-    assert_eq!(pd[3]["review_id"], rid);
+    assert_eq!(order, ["Q0", "Q1", "Q2"]);
+    assert_eq!(pd[0]["prefilter_ok"], 1);
+    assert_eq!(pd[2]["llm_decision_id"], did);
+    assert!(pd[0].get("review_id").is_none());
     assert!(pd[0].as_object().unwrap().contains_key("detail_json"));
 
-    let reviews = trail["reviews"].as_array().unwrap();
-    assert_eq!(reviews.len(), 1);
-    let r = &reviews[0];
-    assert_eq!(r["kind"], "search");
-    assert_eq!(r["decision"], "buy");
-    assert_eq!(r["side"], "yes");
-    assert_eq!(r["ticker"], "EV7-M");
-    assert_eq!(r["probability"], 0.71);
-    assert_eq!(r["explained_by_public_info"], 0);
-    assert_eq!(r["searches_used"], 2);
-    assert_eq!(r["reasoning"], "no public news found");
-    assert_eq!(r["sources"][0]["url"], "https://x.test/a");
+    assert!(trail.get("reviews").is_none());
+    let dossiers = trail["dossier"].as_array().unwrap();
+    assert_eq!(dossiers.len(), 1);
+    let d = &dossiers[0];
+    assert_eq!(d["already_explained"], 0);
+    assert_eq!(d["catalyst_before_close"], 1);
+    assert_eq!(d["public_expectation"], "favours_move");
+    assert_eq!(d["market_type"], "scheduled_decision");
+    assert_eq!(d["searches_used"], 2);
+    assert_eq!(d["sampled"], 0);
+    // The JSON columns come parsed.
+    assert!(d.get("sources_json").is_none() && d.get("catalyst_json").is_none());
+    assert_eq!(d["sources"]["explaining"][0]["url"], "https://x.test/a");
+    assert_eq!(d["catalyst"]["what"], "vote");
+
+    let dl = trail["decisions_llm"].as_array().unwrap();
+    let order: Vec<_> = dl.iter().map(|r| r["policy"].as_str().unwrap()).collect();
+    assert_eq!(order, ["Q1", "Q2"]);
+    assert_eq!(dl[0]["decision"], "buy");
+    assert_eq!(dl[1]["id"], did);
+    assert_eq!(dl[1]["probability"], 0.4);
+    assert_eq!(dl[1]["reason"], "nothing found");
+
+    let mo = trail["maker_orders"].as_array().unwrap();
+    let order: Vec<_> = mo.iter().map(|r| r["policy"].as_str().unwrap()).collect();
+    assert_eq!(order, ["Q0", "Q1"]);
+    assert_eq!(mo[0]["status"], "filled");
+    assert_eq!(mo[1]["status"], "pending");
+    assert_eq!(mo[0]["limit_c"], 48);
 
     assert_eq!(trail["labels"]["passes"].as_array().unwrap().len(), 3);
     assert_eq!(trail["labels"]["derived_label"], "explained_later");
@@ -1066,8 +1437,10 @@ fn report_has_every_section() {
         "candidate",
         "members",
         "searches",
-        "reviews",
+        "dossier",
+        "decisions_llm",
         "policy_decisions",
+        "maker_orders",
         "labels",
         "llm_calls",
         "paper_trades",
@@ -1079,7 +1452,8 @@ fn report_has_every_section() {
     }
     assert!(text.contains("derived_label=explained_later"), "{text}");
     assert!(text.contains("https://x.test/a"), "{text}");
-    for gone in ["phrases", "articles", "haiku", "sonnet_reviews"] {
+    assert!(text.contains("nothing found"), "{text}");
+    for gone in ["phrases", "articles", "haiku", "sonnet_reviews", "reviews"] {
         assert!(!text.contains(&format!("== {gone}")), "{gone}");
     }
     assert!(report::build(c, 999).is_err());
@@ -1142,12 +1516,16 @@ fn paper_buys_bounded_by_run_window() {
     let f = started();
     let c = &f.conn;
     candidate(c, 1, "EV1", "decided", START + 100);
-    trade_for(c, "P3", 1, "EV1", 25, START + 200);
-    candidate(c, 2, "EV2", "decided", START + 30 * DAY - 60);
-    // Opened after the window closed: not a run buy.
-    trade_for(c, "P3", 2, "EV2", 25, START + 30 * DAY + 5);
+    pdec(c, 1, "Q0", START + 150, Some(1), "buy");
+    trade_for(c, "Q0", 1, "EV1", 25, START + 200);
+    // Created after the window closed: its buy is not a run buy.
+    candidate(c, 2, "EV2", "decided", START + 30 * DAY + 5);
+    pdec(c, 2, "Q0", START + 30 * DAY + 10, Some(1), "buy");
+    trade_for(c, "Q0", 2, "EV2", 25, START + 30 * DAY + 20);
     let s = status::build(c, &f.settings, START + 31 * DAY).unwrap();
-    assert_eq!(s["funnel"]["p3_buys"], 1);
+    assert_eq!(s["funnel"]["buys"]["Q0"], 1);
+    assert_eq!(s["funnel"]["math_pit"], 1);
+    assert_eq!(s["today"]["bought_by_policy"]["Q0"], 0);
 }
 
 #[test]
@@ -1168,35 +1546,248 @@ fn finished_waits_for_investigations() {
 }
 
 #[test]
-fn verdict_is_per_policy() {
+fn verdict_is_per_policy_and_fill_kind() {
     let f = started();
     let c = &f.conn;
     candidate(c, 1, "EV", "decided", START + 100);
-    // 30 settled trades per policy on distinct events: P0 loses, P1 wins.
+    // 30 settled Q0 trades of each kind on distinct events: the maker fills win, the taker fills lose.
     for i in 0..30 {
-        let t0 = trade_for(c, "P0", 1, &format!("A{i}"), 10, START + 200);
-        settle(c, t0, -100, START + 300 + i);
-        let t1 = trade_for(c, "P1", 1, &format!("B{i}"), 10, START + 200);
-        settle(c, t1, 100, START + 300 + i);
+        let m = trade_kind(
+            c,
+            "Q0",
+            FillKind::Maker,
+            1,
+            &format!("A{i}"),
+            10,
+            START + 200,
+        );
+        settle(c, m, 100, START + 300 + i);
+        let t = trade_kind(
+            c,
+            "Q0",
+            FillKind::Taker,
+            1,
+            &format!("B{i}"),
+            10,
+            START + 200,
+        );
+        settle(c, t, -50, START + 300 + i);
     }
     let now = START + 40 * DAY;
-    let p0 = run::load_verdict(c, Policy::P0, now).unwrap();
-    let p1 = run::load_verdict(c, Policy::P1, now).unwrap();
-    assert_eq!((p0.n, p0.label.as_str()), (30, "SHUT OFF"));
-    assert_eq!((p1.n, p1.label.as_str()), (30, "KEEP"));
-    assert!(p0.pnl_c < 0 && p1.pnl_c > 0);
-    let p2 = run::load_verdict(c, Policy::P2, now).unwrap();
-    assert_eq!((p2.n, p2.label.as_str()), (0, "NOT ENOUGH TRADES"));
-    let all = run::load_verdicts(c, now).unwrap();
-    assert_eq!(all.len(), 4);
-    assert_eq!(all[&Policy::P1], p1);
-    assert_eq!(run::settled_trades(c, None, i64::MAX).unwrap().len(), 60);
+    let q0m = run::load_verdict(c, Policy::Q0, FillKind::Maker, now).unwrap();
+    let q0t = run::load_verdict(c, Policy::Q0, FillKind::Taker, now).unwrap();
+    assert_eq!((q0m.n, q0m.label.as_str(), q0m.pnl_c), (30, "KEEP", 3000));
     assert_eq!(
-        run::settled_trades(c, Some(Policy::P0), i64::MAX)
+        (q0t.n, q0t.label.as_str(), q0t.pnl_c),
+        (30, "SHUT OFF", -1500)
+    );
+    let q1m = run::load_verdict(c, Policy::Q1, FillKind::Maker, now).unwrap();
+    assert_eq!((q1m.n, q1m.label.as_str()), (0, "NOT ENOUGH TRADES"));
+    // `load_verdicts` is the maker map, one entry per policy.
+    let makers = run::load_verdicts(c, now).unwrap();
+    assert_eq!(makers.len(), 3);
+    assert_eq!(makers[&Policy::Q0], q0m);
+    assert_eq!(makers[&Policy::Q1], q1m);
+    assert_eq!(
+        makers[&Policy::Q2],
+        run::load_verdict(c, Policy::Q2, FillKind::Maker, now).unwrap()
+    );
+    // `load_verdicts_by_kind` holds both kinds of every policy.
+    let by_kind = run::load_verdicts_by_kind(c, now).unwrap();
+    assert_eq!(by_kind.len(), 6);
+    assert_eq!(by_kind[&(Policy::Q0, FillKind::Maker)], q0m);
+    assert_eq!(by_kind[&(Policy::Q0, FillKind::Taker)], q0t);
+    assert_eq!(by_kind[&(Policy::Q1, FillKind::Maker)], q1m);
+    assert_eq!(by_kind[&(Policy::Q2, FillKind::Taker)].n, 0);
+    // Ten days after the window with nothing open, pending or due, the run is finished: both are final.
+    assert!(!q0m.provisional && !q0t.provisional);
+}
+
+#[test]
+fn settled_trades_filters_by_kind() {
+    let f = started();
+    let c = &f.conn;
+    candidate(c, 1, "EV1", "decided", START + 100);
+    candidate(c, 2, "EV2", "decided", START + 100);
+    let m = trade_kind(c, "Q0", FillKind::Maker, 1, "EV1", 10, START + 200);
+    let t = trade_kind(c, "Q0", FillKind::Taker, 1, "EV1", 12, START + 200);
+    let q1 = trade_kind(c, "Q1", FillKind::Taker, 2, "EV2", 7, START + 200);
+    settle(c, m, 100, START + 300);
+    settle(c, t, -40, START + 301);
+    settle(c, q1, 5, START + 302);
+
+    let all = run::settled_trades(c, None, None, i64::MAX).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(
+        all.iter().map(|x| x.fill_kind).collect::<Vec<_>>(),
+        [FillKind::Maker, FillKind::Taker, FillKind::Taker]
+    );
+    let makers = run::settled_trades(c, None, Some(FillKind::Maker), i64::MAX).unwrap();
+    assert_eq!(makers.len(), 1);
+    assert_eq!((makers[0].contracts, makers[0].pnl_c), (10, 100));
+    assert_eq!(makers[0].fill_kind, FillKind::Maker);
+    let takers = run::settled_trades(c, None, Some(FillKind::Taker), i64::MAX).unwrap();
+    assert_eq!(takers.len(), 2);
+    assert!(takers.iter().all(|x| x.fill_kind == FillKind::Taker));
+    // Policy and kind filters combine; `until` is exclusive on `settled_ts`.
+    let q0t = run::settled_trades(c, Some(Policy::Q0), Some(FillKind::Taker), i64::MAX).unwrap();
+    assert_eq!(q0t.len(), 1);
+    assert_eq!(q0t[0].contracts, 12);
+    assert_eq!(
+        run::settled_trades(c, Some(Policy::Q0), None, START + 301)
             .unwrap()
             .len(),
-        30
+        1
     );
+}
+
+#[test]
+fn finished_waits_for_pending_maker_orders() {
+    let f = started();
+    let c = &f.conn;
+    let after = START + 30 * DAY + 10;
+    candidate(c, 1, "EV1", "decided", START + 30 * DAY - 3600);
+    assert_eq!(run::phase(c, after).unwrap(), Phase::Finished);
+    // One pending order placed in the last hour of the run: no open trade, no label pass, yet not finished.
+    let id = maker_order(
+        c,
+        &f.log,
+        1,
+        "EV1",
+        "EV1-M",
+        44,
+        10,
+        START + 30 * DAY - 3600,
+        START + 32 * DAY,
+    );
+    assert_eq!(run::phase(c, after).unwrap(), Phase::SettlementOnly);
+    c.execute(
+        "UPDATE maker_orders SET status = 'unfilled', reason = 'expired', resolved_ts = ?2 WHERE id = ?1",
+        params![id, after],
+    )
+    .unwrap();
+    assert_eq!(run::phase(c, after).unwrap(), Phase::Finished);
+}
+
+#[tokio::test]
+async fn minute_step_resolves_pending_maker_orders_before_settlement() {
+    let f = started();
+    let c = &f.conn;
+    candidate(c, 1, "EV1", "decided", START + 50);
+    // A YES order at 44 for 10 placed at +100 on a market that closes at +200; a print at 44 x 10 at +150.
+    let placed = START + 100;
+    let close_ts = START + 200;
+    let id = maker_order(c, &f.log, 1, "EV1", "EV1-M", 44, 10, placed, close_ts);
+    print(c, "EV1-M", placed + 50, 44.0, 10.0);
+    // The watcher is idle (no active market) and the settlement pass finds the market finalized yes.
+    let server = MockServer::start().await;
+    mock_market(&server, "EV1-M", "EV1", close_ts, "yes").await;
+    let h = http(f.dir.path());
+    let now = START + 600;
+    let mut last_settle = 0;
+    let rules = rules();
+    run::minute_step_with(
+        &h,
+        &server.uri(),
+        c,
+        &f.log,
+        &f.settings,
+        now,
+        &mut last_settle,
+        &|| now,
+        &rules,
+    )
+    .await
+    .unwrap();
+
+    let (status, filled, trade_id) = order_state(c, id);
+    assert_eq!((status.as_str(), filled), ("filled", 10));
+    let trade_id = trade_id.expect("a maker trade was opened");
+    let (kind, tstatus, contracts, cost_c): (String, String, i64, i64) = c
+        .query_row(
+            "SELECT fill_kind, status, contracts, cost_c FROM paper_trades WHERE id = ?1",
+            [trade_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!((kind.as_str(), contracts, cost_c), ("maker", 10, 440));
+    // The same step's settlement pass (after the maker pass) settled the new trade: 10 x 100 - 440 = 560.
+    assert_eq!(tstatus, "settled");
+    let pnl: i64 = c
+        .query_row(
+            "SELECT pnl_c FROM settlements WHERE trade_id = ?1",
+            [trade_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pnl, 560);
+    assert_eq!(last_settle, now);
+    assert_eq!(kv_i64(c, "hb:maker"), Some(now));
+    assert_eq!(kv_i64(c, "hb:settlement"), Some(now));
+    assert_eq!(count(c, "SELECT COUNT(*) FROM errors"), 0);
+    assert_eq!(
+        count(c, "SELECT COUNT(*) FROM events WHERE kind = 'maker_fill'"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn maker_failure_is_an_error_row_not_a_loop_error() {
+    let f = started();
+    let c = &f.conn;
+    candidate(c, 1, "EV1", "decided", START + 50);
+    let placed = START + 100;
+    let id = maker_order(
+        c,
+        &f.log,
+        1,
+        "EV1",
+        "EV1-M",
+        44,
+        10,
+        placed,
+        START + 2 * DAY,
+    );
+    // Corrupt the order: it points at a candidate that does not exist, so the fill cannot open its trade
+    // (the foreign key is checked when the trade row is written).
+    c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+    c.execute(
+        "UPDATE maker_orders SET candidate_id = 999 WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+    c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    print(c, "EV1-M", placed + 30, 44.0, 10.0);
+    let h = http(f.dir.path());
+    let now = START + 600;
+    let mut last_settle = i64::MAX / 2; // no settlement pass in this step
+    let rules = rules();
+    run::minute_step(
+        &h,
+        c,
+        &f.log,
+        &f.settings,
+        now,
+        &mut last_settle,
+        &|| now,
+        &rules,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        count(c, "SELECT COUNT(*) FROM errors WHERE source = 'maker'"),
+        1
+    );
+    assert_eq!(
+        count(c, "SELECT COUNT(*) FROM events WHERE kind = 'loop_error'"),
+        0
+    );
+    assert_eq!(kv_i64(c, "hb:maker"), None, "no heartbeat on failure");
+    // The order is left pending for the next pass; nothing was half-written.
+    let (status, filled, trade_id) = order_state(c, id);
+    assert_eq!((status.as_str(), filled, trade_id), ("pending", 0, None));
+    assert_eq!(count(c, "SELECT COUNT(*) FROM paper_trades"), 0);
 }
 
 #[test]
@@ -1208,6 +1799,7 @@ fn voids_excluded_from_verdict_and_win_rate() {
             contracts: 10,
             pnl_c: if i < 20 { 100 } else { -50 },
             void: false,
+            fill_kind: FillKind::Maker,
         })
         .collect();
     let decided = run::verdict(&v);
@@ -1217,6 +1809,7 @@ fn voids_excluded_from_verdict_and_win_rate() {
             contracts: 25,
             pnl_c: 0,
             void: true,
+            fill_kind: FillKind::Maker,
         });
     }
     let with_voids = run::verdict(&v);
@@ -1237,8 +1830,8 @@ fn voids_excluded_from_verdict_and_win_rate() {
     let c = &f.conn;
     candidate(c, 1, "EV1", "decided", START + 100);
     candidate(c, 2, "EV2", "decided", START + 100);
-    let t1 = trade_for(c, "P3", 1, "EV1", 25, START + 200);
-    let t2 = trade_for(c, "P3", 2, "EV2", 25, START + 200);
+    let t1 = trade_for(c, "Q0", 1, "EV1", 25, START + 200);
+    let t2 = trade_for(c, "Q0", 2, "EV2", 25, START + 200);
     settle(c, t1, 400, START + 3600);
     settle_as(c, t2, "void", 0, START + 3600);
     let s = status::build(c, &f.settings, START + 7200).unwrap();

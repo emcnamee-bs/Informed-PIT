@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
-use informed_pit::kalshi::{self, taker_fee_cents, Client, Side};
+use informed_pit::kalshi::{self, maker_fee_cents, taker_fee_cents, Client, Side};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -173,6 +173,27 @@ fn fee_never_negative_at_edges() {
     assert_eq!(taker_fee_cents(0, 50), 0);
     // 1 contract at 1c: 0.07 * 0.01 * 0.99 = 0.0007 dollars -> rounds up to 1 cent.
     assert_eq!(taker_fee_cents(1, 1), 1);
+}
+
+#[test]
+fn maker_fee_zero_off_list_and_rounds_up_on_list() {
+    let listed = ["KXFOO".to_string()];
+    // Off the list: free.
+    assert_eq!(maker_fee_cents(33, 42, "KXFOO", &[]), 0);
+    assert_eq!(maker_fee_cents(33, 42, "KXBAR", &listed), 0);
+    // Listed: ceil(1.75 * C * p * (100 - p) / 10000) cents: 33 at 42 c is 14.07 -> 15.
+    assert_eq!(maker_fee_cents(33, 42, "KXFOO", &listed), 15);
+    assert_eq!(
+        maker_fee_cents(33, 42, "kxfoo", &listed),
+        15,
+        "case-insensitive"
+    );
+    assert_eq!(maker_fee_cents(1, 50, "KXFOO", &listed), 1);
+    // Same zero cases as the taker fee.
+    assert_eq!(maker_fee_cents(0, 50, "KXFOO", &listed), 0);
+    assert_eq!(maker_fee_cents(-3, 50, "KXFOO", &listed), 0);
+    assert_eq!(maker_fee_cents(10, 0, "KXFOO", &listed), 0);
+    assert_eq!(maker_fee_cents(10, 100, "KXFOO", &listed), 0);
 }
 
 #[tokio::test]

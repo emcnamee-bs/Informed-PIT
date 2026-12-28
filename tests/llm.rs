@@ -135,7 +135,11 @@ async fn haiku_body_has_thinking_disabled_and_schema() {
     let body: Value = serde_json::from_slice(&req.body).unwrap();
     assert_eq!(body["model"], "claude-haiku-5-5");
     assert_eq!(body["max_tokens"], 300);
-    assert_eq!(body["system"], "sys prompt");
+    // The system prompt is one cached text block (one `cache_control` breakpoint) for both models.
+    assert_eq!(
+        body["system"],
+        json!([{"type":"text","text":"sys prompt","cache_control":{"type":"ephemeral"}}])
+    );
     assert_eq!(
         body["messages"],
         json!([{"role":"user","content":"user prompt"}])
@@ -158,7 +162,7 @@ async fn sonnet_body_has_adaptive_medium_and_fallback_header() {
     let server = MockServer::start().await;
     mount(
         &server,
-        reply("claude-sonnet-5-5", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
+        reply("claude-sonnet-5-6", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
     )
     .await;
     let f = fx();
@@ -166,13 +170,14 @@ async fn sonnet_body_has_adaptive_medium_and_fallback_header() {
 
     let req = only_request(&server).await;
     let body: Value = serde_json::from_slice(&req.body).unwrap();
-    assert_eq!(body["model"], "claude-sonnet-5-5");
+    assert_eq!(body["model"], "claude-sonnet-5-6");
     assert_eq!(body["thinking"], json!({"type":"adaptive"}));
     assert_eq!(
         body["output_config"],
         json!({"format":{"type":"json_schema","schema":schema()},"effort":"medium"})
     );
     assert_eq!(body["fallbacks"], "default");
+    assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(
         req.headers.get("anthropic-beta").unwrap().to_str().unwrap(),
         "server-side-fallback-2026-07-01"
@@ -185,6 +190,86 @@ async fn sonnet_body_has_adaptive_medium_and_fallback_header() {
             .unwrap(),
         "2026-10-21"
     );
+}
+
+#[tokio::test]
+async fn sonnet_requests_claude_sonnet_5_6() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        reply("claude-sonnet-5-6", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
+    )
+    .await;
+    let f = fx();
+    let (_, meta) = call(&llm(&f, &server), Model::Sonnet, 300).await.unwrap();
+    assert_eq!(Model::Sonnet.id(), "claude-sonnet-5-6");
+    assert_eq!(meta.model_used, "claude-sonnet-5-6");
+    let req = only_request(&server).await;
+    let body = body_of(&req);
+    assert_eq!(body["model"], "claude-sonnet-5-6");
+    assert!(req.headers.get("anthropic-beta").is_some());
+    let (requested, used): (String, String) = f
+        .conn
+        .query_row(
+            "SELECT model_requested, model_used FROM llm_calls",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (requested.as_str(), used.as_str()),
+        ("claude-sonnet-5-6", "claude-sonnet-5-6")
+    );
+    // A served Sonnet 5.5 is no longer a known id: priced at Sonnet rates and logged.
+    assert!(!log_text(f.dir.path()).contains("llm_unknown_model"));
+}
+
+#[tokio::test]
+async fn per_call_timeout_is_applied() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(reply(
+                    "claude-haiku-5-5",
+                    r#"{"answer":"late"}"#,
+                    "end_turn",
+                    10,
+                    5,
+                ))
+                .set_delay(Duration::from_millis(300)),
+        )
+        .mount(&server)
+        .await;
+    let f = fx();
+    let opts = CallOpts {
+        timeout: Some(Duration::from_millis(50)),
+        ..CallOpts::default()
+    };
+    let err = llm(&f, &server)
+        .json_call_with_opts(
+            Model::Haiku,
+            "test",
+            Some(5),
+            "sys prompt",
+            "user prompt",
+            schema(),
+            300,
+            &opts,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Http(_)), "{err:?}");
+    let statuses: Vec<String> = f
+        .conn
+        .prepare("SELECT status FROM llm_calls ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(statuses, ["http_error"], "one request, not retried");
 }
 
 #[tokio::test]
@@ -351,6 +436,93 @@ async fn bad_json_retried_once() {
 }
 
 #[tokio::test]
+async fn schema_enforcement_failed_is_retried_once() {
+    // A 200 with stop_reason schema_enforcement_failed: its content is discarded (even though it would parse),
+    // the call is resent once, and the second reply is used.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reply(
+            "claude-haiku-5-5",
+            r#"{"answer":"junk from the failed attempt"}"#,
+            "schema_enforcement_failed",
+            10,
+            5,
+        )))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reply(
+            "claude-haiku-5-5",
+            r#"{"answer":"ok"}"#,
+            "end_turn",
+            10,
+            5,
+        )))
+        .mount(&server)
+        .await;
+    let f = fx();
+    let (v, _) = call(&llm(&f, &server), Model::Haiku, 300).await.unwrap();
+    assert_eq!(v, json!({"answer":"ok"}));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    let rows: Vec<(String, Option<String>)> = f
+        .conn
+        .prepare("SELECT status, error FROM llm_calls ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "schema_failed".to_string(),
+                Some("stop_reason schema_enforcement_failed".to_string())
+            ),
+            ("ok".to_string(), None),
+        ]
+    );
+    assert!(log_text(f.dir.path()).contains("\"llm_retry\""));
+}
+
+#[tokio::test]
+async fn schema_enforcement_failed_twice_is_bad_json() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        reply(
+            "claude-haiku-5-5",
+            "whatever",
+            "schema_enforcement_failed",
+            10,
+            5,
+        ),
+    )
+    .await;
+    let f = fx();
+    let err = call(&llm(&f, &server), Model::Haiku, 300)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::BadJson(_)), "{err:?}");
+    assert!(
+        err.to_string().contains("schema_enforcement_failed"),
+        "{err}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(rows(&f.conn), 2);
+    let statuses: Vec<String> = f
+        .conn
+        .prepare("SELECT status FROM llm_calls ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(statuses, ["schema_failed", "schema_failed"]);
+}
+
+#[tokio::test]
 async fn bad_json_twice_gives_up_after_one_retry() {
     let server = MockServer::start().await;
     mount(
@@ -372,7 +544,7 @@ async fn day_cap_blocks_call_before_http() {
     let server = MockServer::start().await;
     mount(
         &server,
-        reply("claude-sonnet-5-5", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
+        reply("claude-sonnet-5-6", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
     )
     .await;
     let f = fx();
@@ -465,7 +637,7 @@ async fn thinking_block_skipped_and_fallback_model_priced() {
         .unwrap();
     assert_eq!(
         (req_m.as_str(), used_m.as_str()),
-        ("claude-sonnet-5-5", "claude-haiku-5-5")
+        ("claude-sonnet-5-6", "claude-haiku-5-5")
     );
 }
 
@@ -560,6 +732,7 @@ fn tool_opts(max_uses: u32) -> CallOpts {
         effort: Some("high"),
         search_max_uses: max_uses,
         deadline_ts: None,
+        timeout: None,
     }
 }
 
@@ -590,7 +763,7 @@ async fn tool_call_sends_tools_effort_and_no_format() {
     let server = MockServer::start().await;
     mount(
         &server,
-        reply("claude-sonnet-5-5", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
+        reply("claude-sonnet-5-6", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
     )
     .await;
     let f = fx();
@@ -626,7 +799,7 @@ async fn tool_call_sends_tools_effort_and_no_format() {
 async fn tool_call_prices_searches_from_usage() {
     let server = MockServer::start().await;
     let mut body = reply(
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         r#"{"answer":"hi"}"#,
         "end_turn",
         1_000,
@@ -657,7 +830,7 @@ async fn tool_call_prices_searches_from_usage() {
 #[tokio::test]
 async fn tool_call_parses_last_text_block() {
     let server = MockServer::start().await;
-    let mut body = reply("claude-sonnet-5-5", "unused", "end_turn", 10, 5);
+    let mut body = reply("claude-sonnet-5-6", "unused", "end_turn", 10, 5);
     body["content"] = json!([
         {"type": "text", "text": "Searching..."},
         {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
@@ -679,7 +852,7 @@ async fn tool_call_parses_last_text_block() {
 #[tokio::test]
 async fn tool_call_joins_cited_text_blocks() {
     let server = MockServer::start().await;
-    let mut body = reply("claude-sonnet-5-5", "unused", "end_turn", 10, 5);
+    let mut body = reply("claude-sonnet-5-6", "unused", "end_turn", 10, 5);
     body["content"] = json!([
         {"type": "text", "text": "Searching"},
         {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
@@ -701,7 +874,7 @@ async fn tool_call_joins_cited_text_blocks() {
 #[tokio::test]
 async fn tool_call_strips_a_json_fence() {
     let server = MockServer::start().await;
-    let mut body = reply("claude-sonnet-5-5", "unused", "end_turn", 10, 5);
+    let mut body = reply("claude-sonnet-5-6", "unused", "end_turn", 10, 5);
     body["content"] = json!([
         {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_fetch",
          "input": {"url": "https://example.com"}},
@@ -721,7 +894,7 @@ async fn tool_call_strips_a_json_fence() {
 #[tokio::test]
 async fn pause_turn_after_the_deadline_is_not_resumed() {
     let server = MockServer::start().await;
-    let mut paused = reply("claude-sonnet-5-5", "unused", "pause_turn", 100, 10);
+    let mut paused = reply("claude-sonnet-5-6", "unused", "pause_turn", 100, 10);
     paused["content"] = json!([
         {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
          "input": {"query": "q"}}
@@ -750,7 +923,7 @@ async fn bad_json_after_the_deadline_is_not_retried() {
     let server = MockServer::start().await;
     mount(
         &server,
-        reply("claude-sonnet-5-5", "no json here", "end_turn", 10, 5),
+        reply("claude-sonnet-5-6", "no json here", "end_turn", 10, 5),
     )
     .await;
     let f = fx();
@@ -768,7 +941,7 @@ async fn bad_json_after_the_deadline_is_not_retried() {
 #[tokio::test]
 async fn tool_call_resumes_pause_turn_once() {
     let server = MockServer::start().await;
-    let mut paused = reply("claude-sonnet-5-5", "unused", "pause_turn", 100, 10);
+    let mut paused = reply("claude-sonnet-5-6", "unused", "pause_turn", 100, 10);
     paused["content"] = json!([
         {"type": "text", "text": "Looking."},
         {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
@@ -782,7 +955,7 @@ async fn tool_call_resumes_pause_turn_once() {
         .mount(&server)
         .await;
     let mut done = reply(
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         r#"{"answer":"done"}"#,
         "end_turn",
         200,
@@ -842,7 +1015,7 @@ async fn tool_call_resumes_pause_turn_once() {
 #[tokio::test]
 async fn tool_call_gives_up_after_three_resumes() {
     let server = MockServer::start().await;
-    let mut paused = reply("claude-sonnet-5-5", "unused", "pause_turn", 10, 5);
+    let mut paused = reply("claude-sonnet-5-6", "unused", "pause_turn", 10, 5);
     paused["content"] = json!([{"type": "text", "text": "Still looking."}]);
     mount(&server, paused).await;
     let f = fx();
@@ -893,7 +1066,7 @@ async fn reserve_counts_search_max_uses() {
     let server = MockServer::start().await;
     mount(
         &server,
-        reply("claude-sonnet-5-5", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
+        reply("claude-sonnet-5-6", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
     )
     .await;
     let f = fx();
@@ -922,7 +1095,7 @@ async fn reserve_counts_fetch_and_search_result_tokens() {
     let server = MockServer::start().await;
     mount(
         &server,
-        reply("claude-sonnet-5-5", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
+        reply("claude-sonnet-5-6", r#"{"answer":"hi"}"#, "end_turn", 10, 5),
     )
     .await;
     let f = fx();
@@ -938,6 +1111,7 @@ async fn reserve_counts_fetch_and_search_result_tokens() {
         effort: None,
         search_max_uses: 2,
         deadline_ts: None,
+        timeout: None,
     };
     tool_call(&l, Model::Sonnet, 500, &search_only)
         .await
@@ -950,6 +1124,7 @@ async fn reserve_counts_fetch_and_search_result_tokens() {
         effort: None,
         search_max_uses: 2,
         deadline_ts: None,
+        timeout: None,
     };
     let err = tool_call(&l, Model::Sonnet, 500, &with_fetch)
         .await
