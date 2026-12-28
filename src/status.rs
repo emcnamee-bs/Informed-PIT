@@ -44,7 +44,7 @@ use serde_json::{json, Value};
 use crate::config::Settings;
 use crate::labels::{self, Label};
 use crate::llm::Model;
-use crate::policy::Policy;
+use crate::policy::{FillKind, Policy};
 use crate::run::{self, day_start, utc_date, Phase, DAY_S, KV_DEDUP_PREFIX, KV_HB_PREFIX};
 
 const HOUR_S: i64 = 3600;
@@ -275,7 +275,8 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
     while d <= last {
         let day_end = (d + DAY_S).min(last + 1);
         let f = funnel(conn, (start, end), d, d + DAY_S)?;
-        let settled = run::settled_trades(conn, Some(Policy::Q0), day_end)?;
+        // The verdict figures are on maker fills (spec section 7); Task 9 adds the taker figures beside them.
+        let settled = run::settled_trades(conn, Some(Policy::Q0), Some(FillKind::Maker), day_end)?;
         let v = run::verdict(&settled);
         // Voids are not wins or losses (ruling R21).
         let decided: Vec<_> = settled.iter().filter(|t| !t.void).collect();
@@ -287,7 +288,7 @@ fn series(conn: &Connection, phase: Phase, now: i64) -> rusqlite::Result<Vec<Val
             let pnl: i64 = if p == Policy::Q0 {
                 v.pnl_c
             } else {
-                run::settled_trades(conn, Some(p), day_end)?
+                run::settled_trades(conn, Some(p), Some(FillKind::Maker), day_end)?
                     .iter()
                     .map(|t| t.pnl_c)
                     .sum()

@@ -3,16 +3,20 @@
 //! **Timeline.** `start --confirm` stores `run_start_ts` and `run_end_ts = start + 30 days` in `kv`. Before
 //! that the service is [`Phase::NotStarted`]: it watches and scores (warm-up for the 24 h history) but creates
 //! no candidates. During the 30 days it is [`Phase::Active`]. After the end it is [`Phase::SettlementOnly`]
-//! while paper trades are open, a candidate is being investigated or a label pass is still to run (watcher,
-//! scorer and investigator off; settlement, labelling and status on), then [`Phase::Finished`].
+//! while paper trades are open, a maker order is pending, a candidate is being investigated or a label pass is
+//! still to run (watcher, scorer and investigator off; maker pass, settlement, labelling and status on), then
+//! [`Phase::Finished`]. A maker order placed in the last hours sees no new prints once the watcher stops and
+//! expires unfilled at +4 h (plan decision 13).
 //!
 //! **Service design.** A rusqlite `Connection` is not `Send`, so the service runs on a current-thread runtime
 //! inside one `LocalSet`, as four cooperative `spawn_local` tasks, each with its **own connection** to the
 //! same WAL database (WAL lets them read while another writes; the 5 s busy timeout covers write overlap):
 //!
 //! - **minute task**: at every UTC minute boundary, watcher tick, then score every active market, then
-//!   `on_score`; `expire_old` (in every phase); settlement every 10 minutes; `status.json` every minute. A tick that
-//!   overruns skips the missed minute(s) (logged as `tick_overrun`; the watcher logs the gaps itself).
+//!   `on_score`; `expire_old` (in every phase); the maker pass ([`maker::resolve_due`]: every pending resting
+//!   order against the prints the tick just stored; every phase but finished); settlement every 10 minutes;
+//!   `status.json` every minute. A tick that overruns skips the missed minute(s) (logged as `tick_overrun`; the
+//!   watcher logs the gaps itself).
 //! - **investigator task**: pulls the next queued candidate while the run is active and not paused, and runs
 //!   it to its end through all three policies (a refused LLM call is that policy's `cap_skipped:<scope>`; the
 //!   dossier stops at 80 % of a cap). An investigation takes minutes; because it awaits network I/O, the
@@ -43,7 +47,7 @@ use crate::investigate::{self, Deps};
 use crate::news::NewsEndpoints;
 use crate::policy::{FillKind, Policy};
 use crate::universe::UniverseRules;
-use crate::{candidates, db, kalshi, labels, llm, paper, score, status, universe, watcher};
+use crate::{candidates, db, kalshi, labels, llm, maker, paper, score, status, universe, watcher};
 
 pub const DAY_S: i64 = 86_400;
 /// Length of the run (new candidates), in days.
@@ -61,8 +65,8 @@ const KV_END: &str = "run_end_ts";
 const KV_PAUSED: &str = "paused";
 /// Prefix of the per-UTC-date count of `dedup_suppressed` score outcomes (`dedup_suppressed:YYYY-MM-DD`).
 pub const KV_DEDUP_PREFIX: &str = "dedup_suppressed:";
-/// Prefix of the heartbeat keys: last successful run of a loop part (`hb:watcher`, `hb:scorer`, `hb:settlement`,
-/// `hb:labeller`).
+/// Prefix of the heartbeat keys: last successful run of a loop part (`hb:watcher`, `hb:scorer`, `hb:maker`,
+/// `hb:settlement`, `hb:labeller`).
 pub const KV_HB_PREFIX: &str = "hb:";
 
 const SETTLE_EVERY_S: i64 = 10 * 60;
@@ -171,8 +175,8 @@ fn open_label_passes(conn: &Connection) -> rusqlite::Result<i64> {
     )
 }
 
-/// The phase at `now` (UTC unix seconds). Finished = after the end with no open paper trade, no candidate
-/// being investigated and no label pass left to run.
+/// The phase at `now` (UTC unix seconds). Finished = after the end with no open paper trade, no pending maker
+/// order, no candidate being investigated and no label pass left to run.
 pub fn phase(conn: &Connection, now: i64) -> rusqlite::Result<Phase> {
     let Some((start, end)) = run_window(conn)? else {
         return Ok(Phase::NotStarted);
@@ -183,7 +187,11 @@ pub fn phase(conn: &Connection, now: i64) -> rusqlite::Result<Phase> {
         Phase::Active {
             day: (now - start) / DAY_S + 1,
         }
-    } else if open_trades(conn)? > 0 || investigating(conn)? > 0 || open_label_passes(conn)? > 0 {
+    } else if open_trades(conn)? > 0
+        || maker::pending(conn)? > 0
+        || investigating(conn)? > 0
+        || open_label_passes(conn)? > 0
+    {
         Phase::SettlementOnly
     } else {
         Phase::Finished
@@ -446,55 +454,81 @@ fn bootstrap_ci(clusters: &[(&str, f64, f64)]) -> (f64, f64) {
     (at(0.025), at(0.975))
 }
 
-/// Settled trades with `settled_ts < until`, oldest first; only `policy`'s when given, else every policy's.
+/// Settled trades with `settled_ts < until`, oldest first; only `policy`'s when given (else every policy's),
+/// only `kind` fills when given (else both kinds).
 pub fn settled_trades(
     conn: &Connection,
     policy: Option<Policy>,
+    kind: Option<FillKind>,
     until: i64,
 ) -> rusqlite::Result<Vec<SettledTrade>> {
     let mut stmt = conn.prepare(
         "SELECT p.event_ticker, p.contracts, s.pnl_c, s.result NOT IN ('yes', 'no'), p.fill_kind
          FROM settlements s JOIN paper_trades p ON p.id = s.trade_id
-         WHERE s.settled_ts < ?1 AND (?2 IS NULL OR p.policy = ?2) ORDER BY s.settled_ts, s.id",
+         WHERE s.settled_ts < ?1 AND (?2 IS NULL OR p.policy = ?2) AND (?3 IS NULL OR p.fill_kind = ?3)
+         ORDER BY s.settled_ts, s.id",
     )?;
-    let rows = stmt.query_map(params![until, policy.map(Policy::as_str)], |r| {
-        let kind: String = r.get(4)?;
-        let fill_kind = match kind.as_str() {
-            "maker" => FillKind::Maker,
-            "taker" => FillKind::Taker,
-            other => {
-                return Err(rusqlite::Error::FromSqlConversionFailure(
+    let rows = stmt.query_map(
+        params![
+            until,
+            policy.map(Policy::as_str),
+            kind.map(FillKind::as_str)
+        ],
+        |r| {
+            let kind: String = r.get(4)?;
+            let fill_kind = FillKind::parse(&kind).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
                     4,
                     rusqlite::types::Type::Text,
-                    format!("unknown fill_kind {other:?}").into(),
-                ))
-            }
-        };
-        Ok(SettledTrade {
-            event_ticker: r.get(0)?,
-            contracts: r.get(1)?,
-            pnl_c: r.get(2)?,
-            void: r.get(3)?,
-            fill_kind,
-        })
-    })?;
+                    format!("unknown fill_kind {kind:?}").into(),
+                )
+            })?;
+            Ok(SettledTrade {
+                event_ticker: r.get(0)?,
+                contracts: r.get(1)?,
+                pnl_c: r.get(2)?,
+                void: r.get(3)?,
+                fill_kind,
+            })
+        },
+    )?;
     rows.collect()
 }
 
-/// The verdict on everything `policy` has settled so far; final (not provisional) once the run is
-/// [`Phase::Finished`].
-pub fn load_verdict(conn: &Connection, policy: Policy, now: i64) -> rusqlite::Result<Verdict> {
-    let mut v = verdict(&settled_trades(conn, Some(policy), i64::MAX)?);
+/// The verdict on everything `policy` has settled so far through `kind` fills; final (not provisional) once
+/// the run is [`Phase::Finished`]. The run's verdict is on maker fills (spec section 7); the taker verdict is
+/// the secondary figure shown beside it.
+pub fn load_verdict(
+    conn: &Connection,
+    policy: Policy,
+    kind: FillKind,
+    now: i64,
+) -> rusqlite::Result<Verdict> {
+    let mut v = verdict(&settled_trades(conn, Some(policy), Some(kind), i64::MAX)?);
     v.provisional = phase(conn, now)? != Phase::Finished;
     Ok(v)
 }
 
-/// [`load_verdict`] for every policy.
+/// The maker verdict ([`load_verdict`] with [`FillKind::Maker`]) for every policy.
 pub fn load_verdicts(conn: &Connection, now: i64) -> rusqlite::Result<BTreeMap<Policy, Verdict>> {
     Policy::ALL
         .into_iter()
-        .map(|p| Ok((p, load_verdict(conn, p, now)?)))
+        .map(|p| Ok((p, load_verdict(conn, p, FillKind::Maker, now)?)))
         .collect()
+}
+
+/// [`load_verdict`] for every policy and fill kind (six entries).
+pub fn load_verdicts_by_kind(
+    conn: &Connection,
+    now: i64,
+) -> rusqlite::Result<BTreeMap<(Policy, FillKind), Verdict>> {
+    let mut out = BTreeMap::new();
+    for p in Policy::ALL {
+        for k in FillKind::ALL {
+            out.insert((p, k), load_verdict(conn, p, k, now)?);
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -548,6 +582,30 @@ pub async fn settlement_pass(
             "settlement_pass",
             None,
             json!({"settled": pass.settled, "failures": pass.failures}),
+        );
+    }
+    pass
+}
+
+/// One maker pass ([`maker::resolve_due`] over every pending resting order); the `maker` heartbeat is written
+/// only when no order failed (failures are `errors` rows with source `maker`, and the order stays pending for
+/// the next minute). A pass that examined or failed anything is logged as `maker_pass`.
+pub fn maker_pass(
+    conn: &Connection,
+    log: &EventLog,
+    fee_series: &[String],
+    now: i64,
+) -> maker::ResolvePass {
+    let pass = maker::resolve_due(conn, log, fee_series, now);
+    if pass.failures == 0 {
+        heartbeat(conn, "maker", now);
+    }
+    if pass != maker::ResolvePass::default() {
+        log.log(
+            "maker_pass",
+            None,
+            json!({"checked": pass.checked, "filled": pass.filled, "partial": pass.partial,
+                   "unfilled": pass.unfilled, "failures": pass.failures}),
         );
     }
     pass
@@ -644,10 +702,12 @@ async fn sleep_until_ts(ts: i64) {
     tokio::time::sleep(Duration::from_millis(wait)).await;
 }
 
-/// One watcher tick and scoring pass for `minute_ts`. Errors are recorded, never returned.
+/// One watcher tick (against the Kalshi API at `kalshi_base`) and scoring pass for `minute_ts`. Errors are
+/// recorded, never returned.
 #[allow(clippy::too_many_arguments)]
 async fn minute_work(
     http: &Http,
+    kalshi_base: &str,
     conn: &Connection,
     log: &EventLog,
     settings: &Settings,
@@ -656,7 +716,8 @@ async fn minute_work(
     now_fn: &dyn Fn() -> i64,
     rules: &UniverseRules,
 ) {
-    match watcher::tick(http, conn, log, minute_ts).await {
+    let client = kalshi::Client::with_base(http, kalshi_base).without_raw_bodies();
+    match watcher::tick_with(&client, conn, log, minute_ts).await {
         Ok(_) => heartbeat(conn, "watcher", now_fn()),
         Err(e) => record_error(conn, log, "watcher", &format!("{e:#}"), now_fn()),
     }
@@ -688,9 +749,9 @@ async fn minute_work(
     }
 }
 
-/// Everything the minute task does at `minute_ts` except the status write. `last_settle` is the time of the
-/// last settlement pass and `now_fn` the clock. A database error (e.g. reading the phase) is returned; the loop records it and
-/// tries again at the next minute.
+/// Everything the minute task does at `minute_ts` except the status write, against the production Kalshi API.
+/// `last_settle` is the time of the last settlement pass and `now_fn` the clock. A database error (e.g. reading
+/// the phase) is returned; the loop records it and tries again at the next minute.
 #[allow(clippy::too_many_arguments)]
 pub async fn minute_step(
     http: &Http,
@@ -702,16 +763,66 @@ pub async fn minute_step(
     now_fn: &dyn Fn() -> i64,
     rules: &UniverseRules,
 ) -> Result<()> {
+    minute_step_with(
+        http,
+        kalshi::DEFAULT_BASE,
+        conn,
+        log,
+        settings,
+        minute_ts,
+        last_settle,
+        now_fn,
+        rules,
+    )
+    .await
+}
+
+/// [`minute_step`] against the Kalshi API at `kalshi_base` (tests point it at a mock server). In order: the
+/// watcher tick and scoring pass (watching phases only), `expire_old`, the maker pass (every phase but
+/// finished: the tick's new prints resolve pending orders, so a fill is a paper trade before settlement looks),
+/// then the settlement pass every [`SETTLE_EVERY_S`].
+#[allow(clippy::too_many_arguments)]
+pub async fn minute_step_with(
+    http: &Http,
+    kalshi_base: &str,
+    conn: &Connection,
+    log: &EventLog,
+    settings: &Settings,
+    minute_ts: i64,
+    last_settle: &mut i64,
+    now_fn: &dyn Fn() -> i64,
+    rules: &UniverseRules,
+) -> Result<()> {
     let phase = phase(conn, now_fn())?;
     if phase.watching() {
-        minute_work(http, conn, log, settings, phase, minute_ts, now_fn, rules).await;
+        minute_work(
+            http,
+            kalshi_base,
+            conn,
+            log,
+            settings,
+            phase,
+            minute_ts,
+            now_fn,
+            rules,
+        )
+        .await;
     }
     // Queued candidates time out in every phase, so none stays queued after the run window.
     if let Err(e) = candidates::expire_old(conn, log, now_fn()) {
         record_error(conn, log, "expire", &e.to_string(), now_fn());
     }
+    if phase != Phase::Finished {
+        maker_pass(conn, log, &settings.maker_fee_series, now_fn());
+    }
     if phase != Phase::Finished && now_fn() - *last_settle >= SETTLE_EVERY_S {
-        settlement_pass(&kalshi::Client::new(http), conn, log, now_fn()).await;
+        settlement_pass(
+            &kalshi::Client::with_base(http, kalshi_base),
+            conn,
+            log,
+            now_fn(),
+        )
+        .await;
         *last_settle = now_fn();
     }
     Ok(())
@@ -997,11 +1108,13 @@ pub async fn serve(settings: Settings, rules: UniverseRules) -> Result<()> {
     let http = Rc::new(Http::new(EventLog::new(&data)));
 
     let recovered = investigate::recover_on_boot(&conn, &log)?;
+    let pending_orders = maker::recover_on_boot(&conn, &log)?;
     let ph = phase(&conn, now_ts())?;
     log.log(
         "service_start",
         None,
-        json!({"phase": ph.as_str(), "recovered": recovered, "settings": format!("{settings:?}")}),
+        json!({"phase": ph.as_str(), "recovered": recovered, "pending_maker_orders": pending_orders,
+               "settings": format!("{settings:?}")}),
     );
     // Write a status before the (long) first refresh so the tile shows the service is up.
     if let Err(e) = status::write(&conn, &settings, now_ts()) {

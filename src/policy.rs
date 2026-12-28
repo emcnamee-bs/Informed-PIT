@@ -84,6 +84,15 @@ impl FillKind {
             FillKind::Taker => "taker",
         }
     }
+
+    /// The kind stored as `paper_trades.fill_kind` (`maker` or `taker`); `None` for anything else.
+    pub fn parse(s: &str) -> Option<FillKind> {
+        match s {
+            "maker" => Some(FillKind::Maker),
+            "taker" => Some(FillKind::Taker),
+            _ => None,
+        }
+    }
 }
 
 pub struct PrefilterInput<'a> {
