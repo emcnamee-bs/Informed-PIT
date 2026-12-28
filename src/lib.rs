@@ -12,6 +12,7 @@ pub mod investigate;
 pub mod kalshi;
 pub mod labels;
 pub mod llm;
+pub mod maker;
 pub mod news;
 pub mod paper;
 pub mod policy;

@@ -41,7 +41,7 @@ use crate::features::{self, OrderFlow};
 use crate::http::Http;
 use crate::investigate::{self, Deps};
 use crate::news::NewsEndpoints;
-use crate::policy::Policy;
+use crate::policy::{FillKind, Policy};
 use crate::universe::UniverseRules;
 use crate::{candidates, db, kalshi, labels, llm, paper, score, status, universe, watcher};
 
@@ -333,6 +333,8 @@ pub struct SettledTrade {
     /// The market resolved to neither yes nor no (cost refunded, `pnl_c` 0). Ruling R21: voids are left out
     /// of `n`, the bootstrap and the win rate, and counted separately.
     pub void: bool,
+    /// How the trade was filled (the verdict is on maker fills; the taker shadow is reported beside it).
+    pub fill_kind: FillKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -451,16 +453,29 @@ pub fn settled_trades(
     until: i64,
 ) -> rusqlite::Result<Vec<SettledTrade>> {
     let mut stmt = conn.prepare(
-        "SELECT p.event_ticker, p.contracts, s.pnl_c, s.result NOT IN ('yes', 'no') FROM settlements s
-         JOIN paper_trades p ON p.id = s.trade_id
+        "SELECT p.event_ticker, p.contracts, s.pnl_c, s.result NOT IN ('yes', 'no'), p.fill_kind
+         FROM settlements s JOIN paper_trades p ON p.id = s.trade_id
          WHERE s.settled_ts < ?1 AND (?2 IS NULL OR p.policy = ?2) ORDER BY s.settled_ts, s.id",
     )?;
     let rows = stmt.query_map(params![until, policy.map(Policy::as_str)], |r| {
+        let kind: String = r.get(4)?;
+        let fill_kind = match kind.as_str() {
+            "maker" => FillKind::Maker,
+            "taker" => FillKind::Taker,
+            other => {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Text,
+                    format!("unknown fill_kind {other:?}").into(),
+                ))
+            }
+        };
         Ok(SettledTrade {
             event_ticker: r.get(0)?,
             contracts: r.get(1)?,
             pnl_c: r.get(2)?,
             void: r.get(3)?,
+            fill_kind,
         })
     })?;
     rows.collect()
