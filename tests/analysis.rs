@@ -124,11 +124,11 @@ async fn counterfactual_buckets_from_seeded_results() {
     let f = started();
     let c = &f.conn;
     seed(c);
-    // A real Q0 trade on candidate 1: filled at 65 (3 above the candidate price), settled for 830.
+    // A real Q0 maker trade on candidate 1: filled at 65 (3 above the candidate price), settled for 830.
     c.execute(
         "INSERT INTO paper_trades (id, candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c,
-                                   avg_price_c, levels_json, close_ts, opened_ts, status)
-         VALUES (1, 1, 'Q0', 'EV1', 'TA', 'no', 25, 1625, 45, 65, '[]', ?1, ?2, 'settled')",
+                                   avg_price_c, levels_json, close_ts, opened_ts, status, fill_kind)
+         VALUES (1, 1, 'Q0', 'EV1', 'TA', 'no', 25, 1625, 45, 65, '[]', ?1, ?2, 'settled', 'maker')",
         params![START + DAY, START + 150],
     )
     .unwrap();

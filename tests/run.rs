@@ -10,7 +10,8 @@ use informed_pit::db;
 use informed_pit::eventlog::EventLog;
 use informed_pit::http::Http;
 use informed_pit::investigate::Deps;
-use informed_pit::kalshi::Client;
+use informed_pit::kalshi::{Client, Side};
+use informed_pit::maker::{self, PlaceOutcome, PlaceRequest};
 use informed_pit::news::NewsEndpoints;
 use informed_pit::policy::{FillKind, Policy};
 use informed_pit::run::{self, Phase, SettledTrade};
@@ -19,7 +20,8 @@ use informed_pit::{report, status};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use tempfile::TempDir;
-use wiremock::MockServer;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// 2026-11-18 14:00:00 UTC: the run starts here in these tests.
 const START: i64 = 1_795_010_400;
@@ -71,7 +73,7 @@ fn trade(conn: &Connection, candidate_id: i64, event: &str, contracts: i64, open
     trade_for(conn, "Q0", candidate_id, event, contracts, opened)
 }
 
-/// An open paper trade for `policy`; returns its id.
+/// An open maker-filled paper trade for `policy` (the verdict's kind); returns its id.
 fn trade_for(
     conn: &Connection,
     policy: &str,
@@ -80,14 +82,110 @@ fn trade_for(
     contracts: i64,
     opened: i64,
 ) -> i64 {
+    trade_kind(
+        conn,
+        policy,
+        FillKind::Maker,
+        candidate_id,
+        event,
+        contracts,
+        opened,
+    )
+}
+
+/// An open paper trade for `policy` with an explicit fill kind; returns its id.
+fn trade_kind(
+    conn: &Connection,
+    policy: &str,
+    kind: FillKind,
+    candidate_id: i64,
+    event: &str,
+    contracts: i64,
+    opened: i64,
+) -> i64 {
     conn.execute(
         "INSERT INTO paper_trades (candidate_id, policy, event_ticker, ticker, side, contracts, cost_c, fee_c, avg_price_c,
-                                   levels_json, close_ts, opened_ts)
-         VALUES (?1, ?5, ?2, ?2 || '-M', 'yes', ?3, ?3 * 60, 0, 60, '[]', ?4 + 86400, ?4)",
-        params![candidate_id, event, contracts, opened, policy],
+                                   levels_json, close_ts, opened_ts, fill_kind)
+         VALUES (?1, ?5, ?2, ?2 || '-M', 'yes', ?3, ?3 * 60, 0, 60, '[]', ?4 + 86400, ?4, ?6)",
+        params![candidate_id, event, contracts, opened, policy, kind.as_str()],
     )
     .unwrap();
     conn.last_insert_rowid()
+}
+
+/// A pending Q0 maker order (YES at `limit_c` for `size` contracts) placed at `placed`; returns its id.
+#[allow(clippy::too_many_arguments)]
+fn maker_order(
+    conn: &Connection,
+    log: &EventLog,
+    candidate_id: i64,
+    event: &str,
+    ticker: &str,
+    limit_c: u32,
+    size: i64,
+    placed: i64,
+    close_ts: i64,
+) -> i64 {
+    let req = PlaceRequest {
+        policy: Policy::Q0,
+        candidate_id,
+        event_ticker: event,
+        ticker,
+        series_ticker: "KXTEST",
+        side: Side::Yes,
+        limit_c,
+        size,
+        close_ts,
+        now: placed,
+    };
+    match maker::place(conn, log, &req).unwrap() {
+        PlaceOutcome::Placed(id) => id,
+        other => panic!("expected Placed, got {other:?}"),
+    }
+}
+
+/// One print on the tape, as the watcher stores it.
+fn print(conn: &Connection, ticker: &str, ts: i64, yes_price_c: f64, count: f64) {
+    conn.execute(
+        "INSERT INTO trades (trade_id, ticker, ts, yes_price_c, count, taker_side)
+         VALUES ('tr-' || ?1 || '-' || ?2, ?1, ?2, ?3, ?4, 'yes')",
+        params![ticker, ts, yes_price_c, count],
+    )
+    .unwrap();
+}
+
+/// `(status, filled, trade_id)` of a maker order.
+fn order_state(conn: &Connection, id: i64) -> (String, i64, Option<i64>) {
+    conn.query_row(
+        "SELECT status, filled, trade_id FROM maker_orders WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap()
+}
+
+fn iso(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// A finalized market with `result` at `GET /markets/{ticker}` (the settlement pass reads it).
+async fn mock_market(server: &MockServer, ticker: &str, event: &str, close_ts: i64, result: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("/markets/{ticker}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"market": {
+            "ticker": ticker, "event_ticker": event, "title": "t", "yes_sub_title": "s",
+            "close_time": iso(close_ts), "status": "finalized", "result": result,
+            "yes_bid_dollars": "0.4000", "yes_ask_dollars": "0.4500", "last_price_dollars": "0.4200",
+            "volume_fp": "10.00", "volume_24h_fp": "5.00", "open_interest_fp": "7.00"
+        }})))
+        .mount(server)
+        .await;
+}
+
+fn count(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
 fn settle(conn: &Connection, trade_id: i64, pnl_c: i64, ts: i64) {
@@ -393,12 +491,12 @@ fn phase_transitions() {
     assert_eq!(run::phase(c, START + 31 * DAY).unwrap(), Phase::Finished);
     // The verdict is final only once finished.
     assert!(
-        run::load_verdict(c, Policy::Q0, START + 29 * DAY)
+        run::load_verdict(c, Policy::Q0, FillKind::Maker, START + 29 * DAY)
             .unwrap()
             .provisional
     );
     assert!(
-        !run::load_verdict(c, Policy::Q0, START + 32 * DAY)
+        !run::load_verdict(c, Policy::Q0, FillKind::Maker, START + 32 * DAY)
             .unwrap()
             .provisional
     );
@@ -1181,35 +1279,248 @@ fn finished_waits_for_investigations() {
 }
 
 #[test]
-fn verdict_is_per_policy() {
+fn verdict_is_per_policy_and_fill_kind() {
     let f = started();
     let c = &f.conn;
     candidate(c, 1, "EV", "decided", START + 100);
-    // 30 settled trades per policy on distinct events: Q0 loses, Q1 wins.
+    // 30 settled Q0 trades of each kind on distinct events: the maker fills win, the taker fills lose.
     for i in 0..30 {
-        let t0 = trade_for(c, "Q0", 1, &format!("A{i}"), 10, START + 200);
-        settle(c, t0, -100, START + 300 + i);
-        let t1 = trade_for(c, "Q1", 1, &format!("B{i}"), 10, START + 200);
-        settle(c, t1, 100, START + 300 + i);
+        let m = trade_kind(
+            c,
+            "Q0",
+            FillKind::Maker,
+            1,
+            &format!("A{i}"),
+            10,
+            START + 200,
+        );
+        settle(c, m, 100, START + 300 + i);
+        let t = trade_kind(
+            c,
+            "Q0",
+            FillKind::Taker,
+            1,
+            &format!("B{i}"),
+            10,
+            START + 200,
+        );
+        settle(c, t, -50, START + 300 + i);
     }
     let now = START + 40 * DAY;
-    let p0 = run::load_verdict(c, Policy::Q0, now).unwrap();
-    let p1 = run::load_verdict(c, Policy::Q1, now).unwrap();
-    assert_eq!((p0.n, p0.label.as_str()), (30, "SHUT OFF"));
-    assert_eq!((p1.n, p1.label.as_str()), (30, "KEEP"));
-    assert!(p0.pnl_c < 0 && p1.pnl_c > 0);
-    let p2 = run::load_verdict(c, Policy::Q2, now).unwrap();
-    assert_eq!((p2.n, p2.label.as_str()), (0, "NOT ENOUGH TRADES"));
-    let all = run::load_verdicts(c, now).unwrap();
-    assert_eq!(all.len(), 3);
-    assert_eq!(all[&Policy::Q1], p1);
-    assert_eq!(run::settled_trades(c, None, i64::MAX).unwrap().len(), 60);
+    let q0m = run::load_verdict(c, Policy::Q0, FillKind::Maker, now).unwrap();
+    let q0t = run::load_verdict(c, Policy::Q0, FillKind::Taker, now).unwrap();
+    assert_eq!((q0m.n, q0m.label.as_str(), q0m.pnl_c), (30, "KEEP", 3000));
     assert_eq!(
-        run::settled_trades(c, Some(Policy::Q0), i64::MAX)
+        (q0t.n, q0t.label.as_str(), q0t.pnl_c),
+        (30, "SHUT OFF", -1500)
+    );
+    let q1m = run::load_verdict(c, Policy::Q1, FillKind::Maker, now).unwrap();
+    assert_eq!((q1m.n, q1m.label.as_str()), (0, "NOT ENOUGH TRADES"));
+    // `load_verdicts` is the maker map, one entry per policy.
+    let makers = run::load_verdicts(c, now).unwrap();
+    assert_eq!(makers.len(), 3);
+    assert_eq!(makers[&Policy::Q0], q0m);
+    assert_eq!(makers[&Policy::Q1], q1m);
+    assert_eq!(
+        makers[&Policy::Q2],
+        run::load_verdict(c, Policy::Q2, FillKind::Maker, now).unwrap()
+    );
+    // `load_verdicts_by_kind` holds both kinds of every policy.
+    let by_kind = run::load_verdicts_by_kind(c, now).unwrap();
+    assert_eq!(by_kind.len(), 6);
+    assert_eq!(by_kind[&(Policy::Q0, FillKind::Maker)], q0m);
+    assert_eq!(by_kind[&(Policy::Q0, FillKind::Taker)], q0t);
+    assert_eq!(by_kind[&(Policy::Q1, FillKind::Maker)], q1m);
+    assert_eq!(by_kind[&(Policy::Q2, FillKind::Taker)].n, 0);
+    // Ten days after the window with nothing open, pending or due, the run is finished: both are final.
+    assert!(!q0m.provisional && !q0t.provisional);
+}
+
+#[test]
+fn settled_trades_filters_by_kind() {
+    let f = started();
+    let c = &f.conn;
+    candidate(c, 1, "EV1", "decided", START + 100);
+    candidate(c, 2, "EV2", "decided", START + 100);
+    let m = trade_kind(c, "Q0", FillKind::Maker, 1, "EV1", 10, START + 200);
+    let t = trade_kind(c, "Q0", FillKind::Taker, 1, "EV1", 12, START + 200);
+    let q1 = trade_kind(c, "Q1", FillKind::Taker, 2, "EV2", 7, START + 200);
+    settle(c, m, 100, START + 300);
+    settle(c, t, -40, START + 301);
+    settle(c, q1, 5, START + 302);
+
+    let all = run::settled_trades(c, None, None, i64::MAX).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(
+        all.iter().map(|x| x.fill_kind).collect::<Vec<_>>(),
+        [FillKind::Maker, FillKind::Taker, FillKind::Taker]
+    );
+    let makers = run::settled_trades(c, None, Some(FillKind::Maker), i64::MAX).unwrap();
+    assert_eq!(makers.len(), 1);
+    assert_eq!((makers[0].contracts, makers[0].pnl_c), (10, 100));
+    assert_eq!(makers[0].fill_kind, FillKind::Maker);
+    let takers = run::settled_trades(c, None, Some(FillKind::Taker), i64::MAX).unwrap();
+    assert_eq!(takers.len(), 2);
+    assert!(takers.iter().all(|x| x.fill_kind == FillKind::Taker));
+    // Policy and kind filters combine; `until` is exclusive on `settled_ts`.
+    let q0t = run::settled_trades(c, Some(Policy::Q0), Some(FillKind::Taker), i64::MAX).unwrap();
+    assert_eq!(q0t.len(), 1);
+    assert_eq!(q0t[0].contracts, 12);
+    assert_eq!(
+        run::settled_trades(c, Some(Policy::Q0), None, START + 301)
             .unwrap()
             .len(),
-        30
+        1
     );
+}
+
+#[test]
+fn finished_waits_for_pending_maker_orders() {
+    let f = started();
+    let c = &f.conn;
+    let after = START + 30 * DAY + 10;
+    candidate(c, 1, "EV1", "decided", START + 30 * DAY - 3600);
+    assert_eq!(run::phase(c, after).unwrap(), Phase::Finished);
+    // One pending order placed in the last hour of the run: no open trade, no label pass, yet not finished.
+    let id = maker_order(
+        c,
+        &f.log,
+        1,
+        "EV1",
+        "EV1-M",
+        44,
+        10,
+        START + 30 * DAY - 3600,
+        START + 32 * DAY,
+    );
+    assert_eq!(run::phase(c, after).unwrap(), Phase::SettlementOnly);
+    c.execute(
+        "UPDATE maker_orders SET status = 'unfilled', reason = 'expired', resolved_ts = ?2 WHERE id = ?1",
+        params![id, after],
+    )
+    .unwrap();
+    assert_eq!(run::phase(c, after).unwrap(), Phase::Finished);
+}
+
+#[tokio::test]
+async fn minute_step_resolves_pending_maker_orders_before_settlement() {
+    let f = started();
+    let c = &f.conn;
+    candidate(c, 1, "EV1", "decided", START + 50);
+    // A YES order at 44 for 10 placed at +100 on a market that closes at +200; a print at 44 x 10 at +150.
+    let placed = START + 100;
+    let close_ts = START + 200;
+    let id = maker_order(c, &f.log, 1, "EV1", "EV1-M", 44, 10, placed, close_ts);
+    print(c, "EV1-M", placed + 50, 44.0, 10.0);
+    // The watcher is idle (no active market) and the settlement pass finds the market finalized yes.
+    let server = MockServer::start().await;
+    mock_market(&server, "EV1-M", "EV1", close_ts, "yes").await;
+    let h = http(f.dir.path());
+    let now = START + 600;
+    let mut last_settle = 0;
+    let rules = rules();
+    run::minute_step_with(
+        &h,
+        &server.uri(),
+        c,
+        &f.log,
+        &f.settings,
+        now,
+        &mut last_settle,
+        &|| now,
+        &rules,
+    )
+    .await
+    .unwrap();
+
+    let (status, filled, trade_id) = order_state(c, id);
+    assert_eq!((status.as_str(), filled), ("filled", 10));
+    let trade_id = trade_id.expect("a maker trade was opened");
+    let (kind, tstatus, contracts, cost_c): (String, String, i64, i64) = c
+        .query_row(
+            "SELECT fill_kind, status, contracts, cost_c FROM paper_trades WHERE id = ?1",
+            [trade_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!((kind.as_str(), contracts, cost_c), ("maker", 10, 440));
+    // The same step's settlement pass (after the maker pass) settled the new trade: 10 x 100 - 440 = 560.
+    assert_eq!(tstatus, "settled");
+    let pnl: i64 = c
+        .query_row(
+            "SELECT pnl_c FROM settlements WHERE trade_id = ?1",
+            [trade_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pnl, 560);
+    assert_eq!(last_settle, now);
+    assert_eq!(kv_i64(c, "hb:maker"), Some(now));
+    assert_eq!(kv_i64(c, "hb:settlement"), Some(now));
+    assert_eq!(count(c, "SELECT COUNT(*) FROM errors"), 0);
+    assert_eq!(
+        count(c, "SELECT COUNT(*) FROM events WHERE kind = 'maker_fill'"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn maker_failure_is_an_error_row_not_a_loop_error() {
+    let f = started();
+    let c = &f.conn;
+    candidate(c, 1, "EV1", "decided", START + 50);
+    let placed = START + 100;
+    let id = maker_order(
+        c,
+        &f.log,
+        1,
+        "EV1",
+        "EV1-M",
+        44,
+        10,
+        placed,
+        START + 2 * DAY,
+    );
+    // Corrupt the order: it points at a candidate that does not exist, so the fill cannot open its trade
+    // (the foreign key is checked when the trade row is written).
+    c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+    c.execute(
+        "UPDATE maker_orders SET candidate_id = 999 WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+    c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    print(c, "EV1-M", placed + 30, 44.0, 10.0);
+    let h = http(f.dir.path());
+    let now = START + 600;
+    let mut last_settle = i64::MAX / 2; // no settlement pass in this step
+    let rules = rules();
+    run::minute_step(
+        &h,
+        c,
+        &f.log,
+        &f.settings,
+        now,
+        &mut last_settle,
+        &|| now,
+        &rules,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        count(c, "SELECT COUNT(*) FROM errors WHERE source = 'maker'"),
+        1
+    );
+    assert_eq!(
+        count(c, "SELECT COUNT(*) FROM events WHERE kind = 'loop_error'"),
+        0
+    );
+    assert_eq!(kv_i64(c, "hb:maker"), None, "no heartbeat on failure");
+    // The order is left pending for the next pass; nothing was half-written.
+    let (status, filled, trade_id) = order_state(c, id);
+    assert_eq!((status.as_str(), filled, trade_id), ("pending", 0, None));
+    assert_eq!(count(c, "SELECT COUNT(*) FROM paper_trades"), 0);
 }
 
 #[test]

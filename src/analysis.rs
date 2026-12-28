@@ -33,7 +33,7 @@ use serde_json::{json, Map, Value};
 
 use crate::kalshi;
 use crate::labels::{self, Label};
-use crate::policy::Policy;
+use crate::policy::{FillKind, Policy};
 use crate::run;
 
 /// Contracts in the counterfactual position.
@@ -307,10 +307,12 @@ fn policies(conn: &Connection, now: i64) -> Result<Value> {
     let verdicts = run::load_verdicts(conn, now)?;
     let mut out = Map::new();
     for (policy, verdict) in verdicts {
-        let settled: Vec<_> = run::settled_trades(conn, Some(policy), i64::MAX)?
-            .into_iter()
-            .filter(|t| !t.void)
-            .collect();
+        // Maker fills, the kind the verdict is on (Task 9 keys this table by policy and fill kind).
+        let settled: Vec<_> =
+            run::settled_trades(conn, Some(policy), Some(FillKind::Maker), i64::MAX)?
+                .into_iter()
+                .filter(|t| !t.void)
+                .collect();
         let wins: Vec<f64> = settled
             .iter()
             .filter(|t| t.pnl_c > 0)
