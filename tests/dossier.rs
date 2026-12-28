@@ -184,7 +184,7 @@ async fn dossier_call_sends_two_tools_effort_low_no_format_and_cached_system() {
     assert_eq!(reqs.len(), 1);
     let body = body_of(&reqs[0]);
     assert_eq!(body["model"], "claude-haiku-5-5");
-    assert_eq!(body["max_tokens"], 1_500);
+    assert_eq!(body["max_tokens"], 4_000);
     assert_eq!(body["thinking"]["type"], "disabled");
     assert!(body.get("output_config").is_none(), "{body}");
     assert!(body.get("fallbacks").is_none());

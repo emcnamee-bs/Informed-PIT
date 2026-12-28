@@ -6,7 +6,10 @@
 //! limit fills up to its `count` contracts at OUR limit price (conservative on price, size capped by the
 //! print). The tape cursor is `trades.id` (insertion order), not `ts`: the watcher can store a print late with
 //! an earlier `ts` (plan decision 2), so `ts > last_checked_ts` would skip it for good. Prints before
-//! `placed_ts` and after `min(now, expires_ts, close_ts)` never count.
+//! `placed_ts` and after `min(expires_ts, close_ts)` never count. The query is not bounded by `now`: a stored
+//! print has already happened, and Kalshi pages newest-first, so a print whose `ts` is a little ahead of our
+//! clock (skew) can get a lower id than an older print in the same tick; bounding by `now` would move the
+//! cursor past it for good. `now` only drives the expiry and close transitions.
 //!
 //! Status transitions: `filled` (a trade for `size`), `partial` (at expiry with at least
 //! [`MIN_CONTRACTS`] filled: a trade for `filled`), `unfilled` (reason `closed` when the market closed
@@ -346,7 +349,8 @@ fn open_trade(
 
 /// Resolve one pending order against the tape in one transaction (see the module docs).
 fn resolve_one(conn: &Connection, o: &Order, fee_series: &[String], now: i64) -> Result<Resolved> {
-    let until = now.min(o.expires_ts).min(o.close_ts);
+    // Not `now`: see the module docs (a stored print has happened; the cursor must not skip a skewed one).
+    let until = o.expires_ts.min(o.close_ts);
     let prints = new_prints(conn, o, until)?;
     db::with_tx(conn, |tx| {
         let mut filled = o.filled;
@@ -490,6 +494,55 @@ pub fn resolve_due(
         }
     }
     pass
+}
+
+/// Resolve the pending order of (`candidate_id`, `policy`), if there is one, as `unfilled` with `reason`
+/// (no trade, whatever was filled so far): one transaction with an `events` row `maker_order` of the same
+/// shape as the tape transitions, then a JSONL line. Used by the investigator's boot recovery for an order
+/// placed by a policy that never recorded its row (`restart`). Returns whether an order was cancelled.
+pub fn cancel_pending(
+    conn: &Connection,
+    log: &EventLog,
+    candidate_id: i64,
+    policy: Policy,
+    reason: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let tx = Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let order: Option<(i64, String, String, i64, i64, i64)> = tx
+        .query_row(
+            "SELECT id, ticker, side, limit_c, size, filled FROM maker_orders
+             WHERE candidate_id = ?1 AND policy = ?2 AND status = 'pending'",
+            params![candidate_id, policy.as_str()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, ticker, side, limit_c, size, filled)) = order else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE maker_orders SET status = 'unfilled', reason = ?2, trade_id = NULL, resolved_ts = ?3
+         WHERE id = ?1",
+        params![id, reason, now],
+    )?;
+    let payload = json!({
+        "order_id": id, "from": "pending", "to": "unfilled", "policy": policy.as_str(), "ticker": ticker,
+        "side": side, "limit_c": limit_c, "filled": filled, "size": size, "reason": reason,
+        "trade_id": Value::Null,
+    });
+    event_row(&tx, "maker_order", candidate_id, now, &payload)?;
+    tx.commit()?;
+    log.log("maker_order", Some(candidate_id), payload);
+    Ok(true)
 }
 
 /// How many orders are still pending.

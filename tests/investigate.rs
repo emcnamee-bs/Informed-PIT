@@ -16,9 +16,11 @@ use informed_pit::http::Http;
 use informed_pit::investigate::{recover_on_boot, run_one, Deps, FinalStatus, MAX_ELAPSED_S};
 use informed_pit::kalshi::Side;
 use informed_pit::labels::PASS_OFFSETS_S;
+use informed_pit::maker::{self, PlaceOutcome, PlaceRequest};
 use informed_pit::news::NewsEndpoints;
 use informed_pit::policy::{
-    fixed_risk_contracts, limit_maker_c, limit_taker_c, probability_clears, MAX_OPEN_PER_EVENT,
+    fixed_risk_contracts, limit_maker_c, limit_taker_c, probability_clears, Policy,
+    MAX_OPEN_PER_EVENT,
 };
 use informed_pit::review::buy_threshold;
 use rusqlite::{params, Connection};
@@ -835,6 +837,61 @@ async fn sampled_r5_failure_runs_dossier_and_shadow_decisions_without_buying() {
     assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=0".into())));
 }
 
+#[tokio::test]
+async fn sampled_candidate_never_buys_even_when_r5_passes_on_a_later_view() {
+    // Spec 8: a sampled policy never buys. Q0's view fails R5 (YES mid 70); by Q1's and Q2's own reads the
+    // mid is 45 and R5 passes, but the candidate is still sampled, so both stay shadow decisions.
+    let fx = fx_with("1.0").await;
+    mount_markets_times(&fx, Some((69.0, 71.0)), Some(1)).await;
+    mount_markets(&fx, Some((44.0, 46.0))).await;
+    mount_paper(&fx, 0).await;
+    mount_rss(&fx).await;
+    // At side mid 45 the maker limit is 47: 0.80 clears, 0.40 does not.
+    let maker = limit_maker_c(45.0);
+    assert!(probability_clears(0.80, maker) && !probability_clears(0.40, maker));
+    let seen = mount_anthropic_with(
+        &fx,
+        Mocks {
+            q1: q1("buy", 0.80),
+            q2: q2("buy", 0.40),
+            ..Mocks::default()
+        },
+    )
+    .await;
+
+    assert_eq!(run(&fx).await, FinalStatus::Decided);
+    assert_eq!(
+        decisions(&fx.conn),
+        vec![
+            d("Q0", "no_buy", "prefilter:side_price"),
+            d("Q1", "no_buy", "sampled"),
+            d("Q2", "no_buy", "sampled"),
+        ]
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 3, "dossier, Q1, Q2");
+    assert_eq!(
+        count(&fx.conn, "SELECT COUNT(*) FROM dossiers WHERE sampled = 1"),
+        1
+    );
+    assert_eq!(numbers_of(&fx.conn, "Q0").3, Some(false), "Q0 failed R5");
+    for policy in ["Q1", "Q2"] {
+        let n = numbers_of(&fx.conn, policy);
+        assert_eq!(n.3, Some(true), "{policy}: R5 passed on its own view");
+        assert!(n.7, "{policy} is sampled");
+        assert!(n.4, "{policy} has its model decision");
+        assert!(!n.5, "{policy} never buys");
+    }
+    assert_eq!(numbers_of(&fx.conn, "Q1").6, Some(0.80));
+    assert_eq!(detail_of(&fx.conn, "Q1")["shadow_decision"], "shadow_buy");
+    assert_eq!(
+        detail_of(&fx.conn, "Q2")["shadow_decision"],
+        "shadow_no_buy"
+    );
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM maker_orders"), 0);
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
+    assert_eq!(status(&fx.conn), ("decided".into(), Some("buys=0".into())));
+}
+
 /// REVIEW FOCUS 2: under search pressure no dossier is built, but a dossier already stored still decides.
 #[tokio::test]
 async fn search_pressure_skips_the_dossier_but_a_stored_dossier_still_decides() {
@@ -1318,6 +1375,98 @@ async fn recover_on_boot_writes_policy_rows() {
     assert_eq!(status(&fx.conn), ("failed".into(), Some("restart".into())));
     assert_eq!(recover_on_boot(&fx.conn, &fx.log).unwrap(), 0);
     assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM policy_decisions"), 3);
+}
+
+#[tokio::test]
+async fn recover_on_boot_cancels_orphan_maker_orders() {
+    // `open_fills` places the maker order before the row is recorded, so a crash in between leaves a pending
+    // order for a policy whose row will say `error`. Recovery cancels it; an order whose policy did record
+    // its row stays pending.
+    let fx = fx().await;
+    fx.conn
+        .execute(
+            "UPDATE candidates SET status = 'investigating' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    let place = |policy: Policy| -> i64 {
+        let req = PlaceRequest {
+            policy,
+            candidate_id: CAND,
+            event_ticker: "EV",
+            ticker: "M-1",
+            series_ticker: "KXEV",
+            side: Side::Yes,
+            limit_c: 47,
+            size: 33,
+            close_ts: CLOSE,
+            now: NOW,
+        };
+        match maker::place(&fx.conn, &fx.log, &req).unwrap() {
+            PlaceOutcome::Placed(id) => id,
+            other => panic!("expected Placed, got {other:?}"),
+        }
+    };
+    // Q0 bought and recorded its row; Q1 placed its order and crashed before its row.
+    let q0_order = place(Policy::Q0);
+    let q1_order = place(Policy::Q1);
+    fx.conn
+        .execute(
+            "INSERT INTO policy_decisions (candidate_id, policy, ts, decision, reason, detail_json)
+             VALUES (1, 'Q0', ?1, 'buy', 'ok', ?2)",
+            params![NOW, json!({"maker_order_id": q0_order}).to_string()],
+        )
+        .unwrap();
+
+    assert_eq!(recover_on_boot(&fx.conn, &fx.log).unwrap(), 1);
+    let order = |id: i64| -> (String, Option<String>, Option<i64>) {
+        fx.conn
+            .query_row(
+                "SELECT status, reason, trade_id FROM maker_orders WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        order(q1_order),
+        ("unfilled".into(), Some("restart".into()), None)
+    );
+    assert_eq!(order(q0_order), ("pending".into(), None, None));
+    assert_eq!(
+        decisions(&fx.conn),
+        vec![
+            d("Q0", "buy", "ok"),
+            d("Q1", "no_buy", "error"),
+            d("Q2", "no_buy", "error"),
+        ]
+    );
+    let cancelled: Vec<(i64, String)> = fx
+        .conn
+        .prepare(
+            "SELECT json_extract(payload, '$.order_id'), json_extract(payload, '$.reason') FROM events
+             WHERE kind = 'maker_order' AND json_extract(payload, '$.to') = 'unfilled'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(cancelled, vec![(q1_order, "restart".to_string())]);
+    let log = std::fs::read_dir(fx._dir.path().join("logs"))
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect::<String>();
+    assert!(
+        log.contains("\"to\":\"unfilled\"") && log.contains("\"reason\":\"restart\""),
+        "{log}"
+    );
+    assert_eq!(count(&fx.conn, "SELECT COUNT(*) FROM paper_trades"), 0);
+    assert_eq!(status(&fx.conn), ("failed".into(), Some("restart".into())));
+    // Nothing left: a second boot cancels nothing.
+    assert_eq!(recover_on_boot(&fx.conn, &fx.log).unwrap(), 0);
+    assert_eq!(order(q0_order).0, "pending");
 }
 
 #[tokio::test]

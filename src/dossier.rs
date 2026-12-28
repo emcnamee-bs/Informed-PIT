@@ -24,7 +24,10 @@ pub const ROLE: &str = "dossier";
 pub const SEARCH_MAX_USES: u32 = 5;
 pub const FETCH_MAX_USES: u32 = 3;
 pub const FETCH_MAX_CONTENT_TOKENS: u32 = 8_000;
-pub const MAX_TOKENS: u32 = 1_500;
+/// Output budget for the whole server-tool loop: every `server_tool_use` input (up to 5 searches and 3
+/// fetches), the narration between them and the final JSON all count as output, and a truncation loses the
+/// dossier for good (`dossier_error` on Q1 and Q2). 1,500 was too tight for a full loop.
+pub const MAX_TOKENS: u32 = 4_000;
 /// Per-request HTTP timeout; the tool loop can take a few minutes.
 pub const TIMEOUT: Duration = Duration::from_secs(300);
 /// The stored `summary` is cut here (the prompt asks for 120 words).

@@ -24,7 +24,10 @@ use crate::review::{self, Investigation};
 pub const ROLE_PREFIX: &str = "decide_";
 /// Sonnet's `output_config.effort`; Haiku runs with thinking disabled and sends no effort key.
 pub const EFFORT: &str = "medium";
-pub const MAX_TOKENS: u32 = 600;
+/// Output budget shared by Sonnet's adaptive thinking and the JSON reply: thinking counts against `max_tokens`,
+/// so 600 cut the decision off (`stop_reason max_tokens`, no text, `review_error`). The governor reserves
+/// `max_tokens` at the output price, so 4,000 is about 4 c per Sonnet call.
+pub const MAX_TOKENS: u32 = 4_000;
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Fixed (no timestamps, no candidate data) so the one cached system block is reused across calls.

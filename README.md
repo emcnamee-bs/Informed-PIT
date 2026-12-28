@@ -124,7 +124,9 @@ and Q2 never see each other's answers. The rules are fixed before the run starts
 Hard caps on the sum of token and search costs (each search is billed $0.01): **$1.50 per UTC day and $48 per
 run** (`PIT_DAILY_USD_CAP`, `PIT_RUN_USD_CAP`; $50 of credits), plus 30 candidates per day. The governor reserves
 before every call and refuses one that would pass either cap; the refusal is recorded **for the policy**, not the
-candidate: `cap_skipped:<scope>` (`day` or `run`). Q0 spends nothing and is never blocked.
+candidate: `cap_skipped:<scope>` (`day` or `run`). Q0 spends nothing and is never blocked. In-flight reservations
+are tracked per task (the investigator and the labeller each hold their own), so two calls starting in the same
+second can together pass a cap by at most one call's estimate (about 6 cents).
 
 **80 % search-pressure rule**: when today's spend reaches 80 % of the daily cap, or the run's spend 80 % of the run
 cap, no new dossier starts (Q1 and Q2 record `cap_skipped:search_pressure`). Decision calls on a dossier already
@@ -227,7 +229,10 @@ maker_unfilled, taker_refused}`; `dossier` = `{already_explained, catalyst_befor
 `series.days[]` adds `r5_passed, dossiers, maker_fills, maker_unfilled, taker_refused, buys_by_policy,
 agreement_cum`, with `pnl_cum_c_by_policy` maker-only and `pnl_cum_c` / `win_rate_cum` / `ci_*` Q0 maker; `lights`
 (`watcher, scorer, rss, haiku, sonnet, search, labeller, settlement`; `haiku` now covers the dossier, Q2 and the
-labels), `spend` and `labels` (`passes_pending`, `passes_deferred`) as in v2.
+labels), `spend` and `labels` (`passes_pending`, `passes_deferred`) as in v2. `q1_q2_agreement` (and the
+agreement table of `informed-pit analysis`) compares the two policies' **final** `buy` / `no_buy` calls, after
+the probability margin, staleness and exposure checks, on candidates where both reached a model decision; the
+models' raw answers are in `decisions_llm` for a raw comparison.
 
 ### Wall tile 15
 

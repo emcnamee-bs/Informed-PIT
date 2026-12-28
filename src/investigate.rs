@@ -29,9 +29,10 @@
 //!    candidate's deadline `stale` (`{"stage": "dossier_deadline"}`), any other failure `dossier_error`.
 //! 3. **Q1 (Sonnet) then Q2 (Haiku)**, each on a fresh snapshot: R5 failed and not sampled -> `prefilter:<why>`
 //!    with no call; else [`crate::decide::run`] on the dossier (a stored decision is reused), then a fresh
-//!    snapshot again and [`policy::decide`] on the model's verdict at the maker limit. A sampled R5 failure
-//!    stores the model's answer but never buys: the row stays `prefilter:<why>` with `sampled = 1`, the
-//!    probability and `detail.shadow_decision` (`shadow_buy` / `shadow_no_buy`).
+//!    snapshot again and [`policy::decide`] on the model's verdict at the maker limit. A sampled candidate
+//!    stores the model's answer but never buys, even when R5 passes on the policy's own later view (spec 8):
+//!    the row is `no_buy` / `prefilter:<why>` (R5 failed on that view) or `sampled` (it passed) with
+//!    `sampled = 1`, the probability and `detail.shadow_decision` (`shadow_buy` / `shadow_no_buy`).
 //! 4. **Two shadow fills per buy** ([`open_fills`]): the maker order first ([`crate::maker::place`] at
 //!    [`policy::limit_maker_c`]; refused for exposure -> `no_buy` / `paper_event_exposure`, no taker attempt),
 //!    then the taker book walk ([`paper::open_outcome`] to [`policy::limit_taker_c`]); a refused taker fill
@@ -176,9 +177,11 @@ fn transition(
 
 /// After a restart nothing is investigating any more: every `investigating` candidate becomes `failed` with
 /// reason `restart` (each with its event), and every policy of it that had not decided gets a `no_buy` /
-/// `error` row (detail `{"reason":"restart"}`), so each failed candidate still has one row per policy. The
-/// rows come first: a crash in between leaves the candidate `investigating` for the next boot to finish.
-/// Returns how many candidates.
+/// `error` row (detail `{"reason":"restart"}`), so each failed candidate still has one row per policy. Such a
+/// policy may have placed its maker order before the crash ([`open_fills`] places it before the row is
+/// recorded): that order is cancelled first ([`maker::cancel_pending`], `unfilled` / `restart`), so no P&L
+/// accrues to a policy whose row says `error`. The rows come first: a crash in between leaves the candidate
+/// `investigating` for the next boot to finish. Returns how many candidates.
 pub fn recover_on_boot(conn: &Connection, log: &EventLog) -> Result<usize> {
     let ids: Vec<i64> = conn
         .prepare("SELECT id FROM candidates WHERE status = 'investigating' ORDER BY id")?
@@ -190,6 +193,7 @@ pub fn recover_on_boot(conn: &Connection, log: &EventLog) -> Result<usize> {
         let done = decided_policies(conn, id)?;
         for policy in Policy::ALL {
             if !done.contains(policy.as_str()) {
+                maker::cancel_pending(conn, log, id, policy, "restart", now)?;
                 let row = Row::new(policy).no_buy("error", json!({"reason": "restart"}));
                 record(conn, log, id, direction, row, now)?;
             }
@@ -472,7 +476,8 @@ struct Ctx<'a> {
     input: &'a Investigation,
     /// `created_ts + MAX_ELAPSED_S`: the LLM calls' deadline, the same moment as the staleness rule.
     deadline: i64,
-    /// A failed-R5 candidate in the shadow sample: the dossier and both decisions run, nothing is bought.
+    /// A failed-R5 candidate in the shadow sample: the dossier and both decisions run, nothing is bought (not
+    /// even when R5 passes on a policy's later view).
     sampled: bool,
     now_fn: &'a dyn Fn() -> i64,
 }
@@ -692,12 +697,16 @@ async fn run_llm_policy(
     if let Some(why) = v.stale.take() {
         return Ok(row.no_buy("stale", why));
     }
-    // A failed R5 ends the policy here unless the candidate is sampled: then the call still runs as a shadow
-    // decision (`shadow` carries the prefilter reason the row keeps).
-    let shadow = match v.prefilter {
+    // A failed R5 ends the policy here unless the candidate is sampled. A sampled candidate always runs the
+    // call as a shadow decision and never buys (spec 8), even when R5 passes on this later view: `shadow` is
+    // the reason its row keeps (`prefilter:<why>` from this view, else `sampled`).
+    let shadow: Option<String> = match v.prefilter {
+        Err(why) if !ctx.sampled => {
+            return Ok(row.no_buy(format!("prefilter:{why}"), json!({})));
+        }
+        Err(why) => Some(format!("prefilter:{why}")),
+        Ok(()) if ctx.sampled => Some("sampled".to_string()),
         Ok(()) => None,
-        Err(why) if ctx.sampled => Some(why),
-        Err(why) => return Ok(row.no_buy(format!("prefilter:{why}"), json!({}))),
     };
     let (dossier_id, dossier) = match dossier {
         DossierState::Ready(id, d) => (*id, d.as_ref()),
@@ -780,15 +789,15 @@ async fn run_llm_policy(
         row.detail["bad_output"] = json!(why);
     }
 
-    if let Some(why) = shadow {
-        // Sampled R5 failure: what the policy would have done had R5 passed, and never a fill.
+    if let Some(reason) = shadow {
+        // Sampled candidate: what the policy would have done had R5 passed, and never a fill.
         let shadow_decision = match policy::decide(policy, Ok(()), Some(&stored.verdict), limit_c) {
             Ok(()) => json!({"shadow_decision": "shadow_buy"}),
             Err(reason) => {
                 json!({"shadow_decision": "shadow_no_buy", "shadow_reason": reason.as_string()})
             }
         };
-        return Ok(row.no_buy(format!("prefilter:{why}"), shadow_decision));
+        return Ok(row.no_buy(reason, shadow_decision));
     }
 
     // The decision itself is taken on a fresh snapshot after the call.

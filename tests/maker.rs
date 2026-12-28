@@ -424,6 +424,39 @@ fn late_arriving_prints_are_not_skipped() {
 }
 
 #[test]
+fn print_timestamped_ahead_of_the_clock_still_fills() {
+    // Kalshi pages newest-first and the watcher stores in that order, so in one tick the newer print (ts
+    // T+40, a little ahead of our clock) gets the lower id. A query bounded by `now` would return only the
+    // older print and move the cursor past the newer one for good.
+    let fx = fx();
+    let id = placed(&fx, &spec(1, "M-1", Side::Yes, 44, 10));
+    trade(&fx.conn, 10, "M-1", T + 40, 44.0, 3.0);
+    trade(&fx.conn, 11, "M-1", T + 20, 43.0, 4.0);
+    let pass = resolve(&fx, T + 30);
+    assert_eq!(
+        pass,
+        ResolvePass {
+            checked: 1,
+            ..ResolvePass::default()
+        }
+    );
+    let (status, filled, _, _, last_trade_id, _) = order(&fx.conn, id);
+    assert_eq!(
+        (status.as_str(), filled, last_trade_id),
+        ("pending", 7, 11),
+        "both prints fill and the cursor is past both"
+    );
+    assert_eq!(event_count(&fx.conn, "maker_fill"), 2);
+
+    // Nothing new once the clock has passed the skewed print.
+    let pass = resolve(&fx, T + 60);
+    assert_eq!(pass.checked, 1);
+    let (status, filled, _, _, last_trade_id, _) = order(&fx.conn, id);
+    assert_eq!((status.as_str(), filled, last_trade_id), ("pending", 7, 11));
+    assert_eq!(event_count(&fx.conn, "maker_fill"), 2);
+}
+
+#[test]
 fn maker_fee_applies_to_listed_series_on_fill() {
     let fx = fx();
     let fee_series = vec!["KXFOO".to_string()];

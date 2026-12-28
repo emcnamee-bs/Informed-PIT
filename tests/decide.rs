@@ -329,7 +329,7 @@ async fn q2_call_is_haiku_with_the_same_prompt_and_no_fallback() {
     assert_eq!(body["output_config"]["format"]["type"], "json_schema");
     assert_eq!(body["output_config"]["format"]["schema"], decide::schema());
     assert!(body.get("tools").is_none());
-    assert_eq!(body["max_tokens"], 600);
+    assert_eq!(body["max_tokens"], 4_000);
     assert_eq!(call_rows(&f.conn)[0].1, "decide_q2");
 }
 
